@@ -3354,6 +3354,17 @@ std::map<std::string, std::string> Agent::cloud_api_http_headers() const
     return h;
 }
 
+std::map<std::string, std::string> Agent::cloud_identity_headers() const
+{
+    std::map<std::string, std::string> h;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& kv : extra_http_headers_) h[kv.first] = kv.second;
+    }
+    h["accept"] = "application/json";
+    return h;
+}
+
 bool Agent::app_cert_provision_transport_ready(const std::string& dev_id) const
 {
     std::shared_ptr<CloudSession> cloud;
@@ -3372,6 +3383,46 @@ bool Agent::app_cert_provision_transport_ready(const std::string& dev_id) const
     }
     const bool cloud_ready = cloud && cloud_seen && cloud->is_connected();
     return lan_ready || cloud_ready;
+}
+
+bool Agent::refresh_app_cert_status()
+{
+    if (obn::config::current().block_cloud) {
+        OBN_DEBUG("app cert status: block_cloud enabled; skipping cloud request");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (app_cert_status_refreshed_) {
+            OBN_DEBUG("app cert status: already refreshed this session");
+            return true;
+        }
+    }
+    std::string app_id = obn::signing::app_cert_leaf_cn();
+    if (app_id.empty()) {
+        // The stock 02.08.04+ cloud leaf CN; the status path needs it even
+        // when local app cert files are not present yet.
+        app_id = "GLOF3813734089-c0cf542a0000";
+    }
+    auto hdrs = cloud_identity_headers();
+    auto st = obn::cloud::fetch_app_cert_status(cloud_region(), app_id, hdrs);
+    if (!st.ok) {
+        OBN_WARN("app cert status: app=%s http=%ld error=%s",
+                 app_id.c_str(), st.http_status, st.error.c_str());
+        return false;
+    }
+    if (!obn::signing::apply_app_cert_status(st.cert_pem, st.crl_pem)) {
+        OBN_WARN("app cert status: app=%s HTTP %ld returned invalid cert/crl; "
+                 "keeping existing material", app_id.c_str(), st.http_status);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_status_refreshed_ = true;
+    }
+    OBN_INFO("app cert status: app=%s refreshed cert=%zu crl=%zu bytes (http=%ld)",
+             app_id.c_str(), st.cert_pem.size(), st.crl_pem.size(), st.http_status);
+    return true;
 }
 
 std::string Agent::cloud_user_id() const
@@ -3505,6 +3556,12 @@ int Agent::apply_login_info(const std::string& login_info_json)
             OBN_WARN("change_user: profile fetch failed: %s", prof.error_message.c_str());
         }
     }
+
+    // Stock fetches the shared app certificate status right after login
+    // (camera_url / auth_probe wires show GET /user/applications/<leaf>/status
+    // immediately after change_user). Do it synchronously here so subsequent
+    // cloud requests see the refreshed cert/crl and the wire order matches.
+    (void)refresh_app_cert_status();
 
     if (auto cb = [this]() { std::lock_guard<std::mutex> lk(mu_); return on_user_login_; }())
         cb(0, "ok");

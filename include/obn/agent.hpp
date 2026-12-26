@@ -484,6 +484,12 @@ public:
     std::string device_display_name_for_ip(const std::string& dev_ip) const;
     // Bearer + optional Studio certification headers for api.bambulab.com.
     std::map<std::string, std::string> cloud_api_http_headers() const;
+    // Studio identity headers only (extra headers + accept), no Authorization.
+    // Matches the stock cert-status GET, which carries no Bearer even logged in.
+    std::map<std::string, std::string> cloud_identity_headers() const;
+    // GET the app-cert status endpoint and apply cert/crl when valid.
+    // Returns true when a valid cert+crl was fetched and applied.
+    bool refresh_app_cert_status();
     // True when app-cert provisioning can be published over a connected LAN
     // session or a connected/subscribed cloud session for dev_id.
     bool app_cert_provision_transport_ready(const std::string& dev_id) const;
@@ -752,6 +758,9 @@ private:
         app_cert_retry_at_;
     // stock_parity: devices that have sent a LAN report this session.
     std::set<std::string> lan_report_seen_;
+    // Stock fetches app-cert status once per session (change_user and an
+    // explicit update_cert share the single GET).
+    bool app_cert_status_refreshed_ = false;
     std::set<std::string> explicit_disconnect_devs_;
     // Signalled when a dev_id is inserted into app_cert_install_sent_ (i.e. the
     // printer acknowledged security.app_cert_install). wait_for_app_cert()

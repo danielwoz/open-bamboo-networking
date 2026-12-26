@@ -43,6 +43,8 @@ namespace obn::cloud_print {
     std::string test_md5_file_hex_upper(const std::string& path);
 }
 
+extern "C" int bambu_network_update_cert(void* agent);
+
 static int fail_count = 0;
 
 #define CHECK(cond)                                                        \
@@ -1221,6 +1223,71 @@ static void test_cloud_auth_headers_and_client_id()
     }
 }
 
+// block_cloud promises no background cloud REST connections. refresh_app_cert_status
+// and apply_login_info (which calls it) must skip the app-cert status GET.
+static void test_app_cert_status_blocked_cloud()
+{
+    PipelineHarness h("cert_status_blocked");
+    CHECK(h.http.ok());
+    if (!h.http.ok()) return;
+    {
+        std::ofstream cf(h.dir / "obn.conf");
+        cf << "log_level = debug\nlog_stderr = 0\nlog_to_file = 0\n"
+           << "block_cloud = 1\n"
+           << "cloud_global_api_host = http://127.0.0.1:" << h.http.port() << "\n"
+           << "cloud_global_web_host = http://127.0.0.1:" << h.http.port() << "\n"
+           << "cloud_global_mqtt_host = 127.0.0.1\n"
+           << "cloud_mqtt_port = 1\n"
+           << "stock_parity = 1\n"
+           << "lan_tls_skip_verify = 1\n";
+        cf.close();
+    }
+    auto a = h.make_agent(); // apply_login_info -> refresh_app_cert_status
+    CHECK(obn::config::current().block_cloud);
+    CHECK(!a->refresh_app_cert_status());
+    // The update_cert ABI entry point also stays off the network.
+    CHECK(bambu_network_update_cert(a.get()) == BAMBU_NETWORK_SUCCESS);
+    CHECK(!a->refresh_app_cert_status());
+    CHECK(h.http.count("GET", "/v1/iot-service/api/user/applications/") == 0);
+    CHECK(h.http.count("GET", "/") == 0);
+}
+
+static void test_app_cert_status_fetch_paths()
+{
+    PipelineHarness h("cert_status_fetch");
+    CHECK(h.http.ok());
+    if (!h.http.ok()) return;
+    obn::config::load_or_create(h.dir.string());
+    auto& http = h.http;
+    const std::map<std::string, std::string> hdrs;
+
+    CHECK(obn::cloud::fetch_app_cert_status("", "", hdrs).error == "empty application id");
+    http.script("GET", "/v1/iot-service/api/user/applications/APP1/status", 200,
+                R"({"cert":"CERT","crl":["CRL1","","CRL2"]})");
+    {
+        auto r = obn::cloud::fetch_app_cert_status("", "APP1", hdrs);
+        CHECK(r.ok && r.cert_pem == "CERT" && r.crl_pem == "CRL1\nCRL2");
+    }
+    http.script("GET", "/v1/iot-service/api/user/applications/APP2/status", 200,
+                R"({"cert":"CERT2","crl":"CRLSTR"})");
+    {
+        auto r = obn::cloud::fetch_app_cert_status("", "APP2", hdrs);
+        CHECK(r.ok && r.cert_pem == "CERT2" && r.crl_pem == "CRLSTR");
+    }
+    http.script("GET", "/v1/iot-service/api/user/applications/APP3/status", 404, "missing");
+    CHECK(obn::cloud::fetch_app_cert_status("", "APP3", hdrs).error == "http 404");
+    http.script("GET", "/v1/iot-service/api/user/applications/APP4/status", 200, "not json");
+    CHECK(!obn::cloud::fetch_app_cert_status("", "APP4", hdrs).error.empty());
+    http.script("GET", "/v1/iot-service/api/user/applications/APP5/status", 200,
+                R"({"cert":"CERT"})");
+    CHECK(obn::cloud::fetch_app_cert_status("", "APP5", hdrs).error ==
+          "response missing cert or crl");
+    http.script("GET", "/v1/iot-service/api/user/applications/APP6/status", 200,
+                R"({"crl":"C"})");
+    CHECK(obn::cloud::fetch_app_cert_status("", "APP6", hdrs).error ==
+          "response missing cert or crl");
+}
+
 int main()
 {
     test_ams_mapping2_sentinel_from_flat();
@@ -1286,6 +1353,9 @@ int main()
 
     test_format_upload_info_matches_stock();
     test_md5_file_hex_upper_matches_stock_style();
+
+    test_app_cert_status_fetch_paths();
+    test_app_cert_status_blocked_cloud();
 
     if (fail_count) {
         std::fprintf(stderr, "%d test(s) failed\n", fail_count);
