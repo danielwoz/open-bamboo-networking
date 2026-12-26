@@ -153,7 +153,9 @@ void apply_config(const obn::config::Settings& cfg)
     if (s.config_applied) return;
     s.config_applied = true;
 
-    if (!std::getenv("OBN_LOG_LEVEL") && !cfg.log_level.empty())
+    if (const char* lv = std::getenv("OBN_LOG_LEVEL"))
+        s.level = parse_level(lv);
+    else if (!cfg.log_level.empty())
         s.level = parse_level(cfg.log_level.c_str());
 
     if (!std::getenv("OBN_LOG_STDERR") && !cfg.log_stderr.empty())
