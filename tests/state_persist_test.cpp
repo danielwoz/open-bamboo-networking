@@ -142,6 +142,35 @@ void test_failed_persist_retries(Result& r)
     fs::remove(path);
 }
 
+void test_rename_failure_cleans_temp(Result& r)
+{
+    // A non-empty directory occupying the destination makes rename fail; the
+    // temporary file must be removed and in-memory state kept.
+    const fs::path dir = fs::temp_directory_path() /
+                         "obn_state_test_rename_fail";
+    const fs::path path = dir / "state.json";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(path);
+    { std::ofstream f(path / "child"); f << "x"; }
+    {
+        obn::state::Store store(path.string());
+        store.remember_machine("printer-x");
+        EXPECT(r, store.remembered_machine() == "printer-x");
+        EXPECT(r, !fs::exists(path.string() + ".tmp"));
+    }
+    fs::remove_all(dir, ec);
+}
+
+#if !defined(_WIN32)
+void test_unopenable_state_temp_is_safe(Result& r)
+{
+    obn::state::Store store("/dev/null/obn_state_test.json");
+    store.remember_machine("printer-y");
+    EXPECT(r, store.remembered_machine() == "printer-y");
+}
+#endif
+
 int main()
 {
     Result r;
@@ -151,6 +180,10 @@ int main()
     test_json_escaping_round_trip(r);
     test_rewrite_replaces_existing_file(r);
     test_failed_persist_retries(r);
+    test_rename_failure_cleans_temp(r);
+#if !defined(_WIN32)
+    test_unopenable_state_temp_is_safe(r);
+#endif
     std::printf("state_persist_test: %d passed, %d failed\n",
                 r.passed, r.failed);
     return r.failed == 0 ? 0 : 1;
