@@ -3570,7 +3570,20 @@ int Agent::apply_login_info(const std::string& login_info_json)
 
 void Agent::clear_session()
 {
-    if (auth_store_) auth_store_->clear();
+    bool had_login_session = false;
+    if (auth_store_) {
+        had_login_session = !auth_store_->snapshot().access_token.empty();
+        auth_store_->clear();
+    }
+    if (had_login_session) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            app_cert_status_refreshed_ = false;
+        }
+        // Drop the cert/crl fetched from the previous cloud session so the next
+        // login re-fetches it and a logged-out agent does not keep cloud material.
+        obn::signing::clear_app_cert_override();
+    }
     if (auto cb = [this]() { std::lock_guard<std::mutex> lk(mu_); return on_user_login_; }())
         cb(1, "logout");
 }
