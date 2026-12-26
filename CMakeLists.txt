@@ -1317,4 +1317,38 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     target_link_libraries(model_metadata_test PRIVATE ZLIB::ZLIB)
     add_test(NAME model_metadata COMMAND model_metadata_test)
 
+
+    # Wire-compliance harness: drives the library against golden traces
+    # captured from the stock plugin (tests/wire-fixtures) with in-process
+    # cloud/printer mocks and asserts the emitted wire contract.
+    # Pinned to the 02.09.02 ABI the fixtures were captured against: the library
+    # emits different fields across ABIs, so a capture is only a valid wire
+    # contract for its own ABI. Built and replayed only when that is the ABI.
+    if(OBN_BUILD_TESTS AND NOT WIN32 AND OBN_ABI_VERSION_HEX STREQUAL "0x020902")
+        find_package(Threads REQUIRED)
+        add_executable(wire_compliance_test
+            tests/wire_compliance_test.cpp
+            tests/lan_mocks.hpp
+            src/cloud_filament.cpp
+            ${OBN_TEST_CORE_SOURCES})
+        target_include_directories(wire_compliance_test PRIVATE include ${OBN_GENERATED_DIR})
+        target_compile_definitions(wire_compliance_test PRIVATE
+            OBN_VERSION_STRING="${OBN_VERSION}"
+            OBN_PROJECT_VERSION_STRING="${OBN_PROJECT_VERSION_STRING}"
+            ABI_VERSION=${OBN_ABI_VERSION_HEX}
+            OBN_TESTING)
+        target_link_libraries(wire_compliance_test PRIVATE
+            obn_mosquitto_iface obn_curl_iface
+            OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+        file(GLOB_RECURSE OBN_WIRE_FIXTURES
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/wire-fixtures/*/flow.json")
+        foreach(_fx ${OBN_WIRE_FIXTURES})
+            file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/tests/wire-fixtures" "${_fx}")
+            string(REPLACE "/flow.json" "" _rel "${_rel}")
+            string(REPLACE "/" "_" _name "${_rel}")
+            add_test(NAME wire_${_name} COMMAND wire_compliance_test "${_fx}")
+            set_tests_properties(wire_${_name} PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        endforeach()
+    endif()
+
 endif()

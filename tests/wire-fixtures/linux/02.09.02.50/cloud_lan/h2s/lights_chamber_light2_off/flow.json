@@ -1,0 +1,50 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "linux",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud_lan",
+    "printer_model": "h2s",
+    "flow": "device_command",
+    "source": "BambuStudio",
+    "command": "ledctrl",
+    "driver_source": "abi-captured",
+    "report_source": "abi-captured"
+  },
+  "identity_block": {
+    "order": []
+  },
+  "driver": {
+    "dev_id": "093000000000000",
+    "access_code": "1234abcd",
+    "signed": false,
+    "command_json": "{\"system\":{\"command\":\"ledctrl\",\"interval_time\":1000,\"led_mode\":\"off\",\"led_node\":\"chamber_light2\",\"led_off_time\":500,\"led_on_time\":500,\"loop_times\":1,\"sequence_id\":\"20011\"}}"
+  },
+  "steps": [
+    {
+      "seq": 1,
+      "id": "publish",
+      "protocol": "mqtt",
+      "channel_only": "cloud_lan",
+      "request": {
+        "topic": "device/{{device_id}}/request",
+        "signed": false,
+        "payload_json": {
+          "system": {
+            "command": "ledctrl",
+            "interval_time": 1000,
+            "led_mode": "off",
+            "led_node": "chamber_light2",
+            "led_off_time": 500,
+            "led_on_time": 500,
+            "loop_times": 1,
+            "sequence_id": "20011"
+          }
+        }
+      },
+      "expect": {}
+    }
+  ],
+  "captured_reports": []
+}
