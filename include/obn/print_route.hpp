@@ -32,9 +32,15 @@ enum class Route {
     Cloud,     // run_cloud_print_job(use_lan_channel=false): full upload to S3
 };
 
-inline bool lan_step_allowed(const std::string& comments)
+inline bool lan_step_allowed(const std::string& comments,
+                             const std::string& connection_type = "lan",
+                             bool               stock_parity = false)
 {
-    return comments.empty();
+    if (!comments.empty()) return false;
+    // Under stock parity, Studio's cloud branch (connection_type != "lan")
+    // calls start_print and the stock plugin takes the pure cloud path there.
+    // Without stock parity, an empty comment still permits the LAN attempt.
+    return !stock_parity || connection_type == "lan";
 }
 
 // `mode` must already be resolved per job (cloud_for_makerworld_only maps to

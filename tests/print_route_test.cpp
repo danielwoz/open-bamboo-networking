@@ -23,22 +23,46 @@ using Mode   = obn::config::CloudPrintMode;
 using R      = pr::Route;
 using Routes = std::vector<R>;
 
-static Routes start_print(Mode m, const std::string& comments)
+static Routes start_print(Mode m, const std::string& comments,
+                          const std::string& connection_type = "lan",
+                          bool stock_parity = true)
 {
-    return pr::routes(m, pr::Entry::StartPrint, pr::lan_step_allowed(comments));
+    return pr::routes(m, pr::Entry::StartPrint,
+                      pr::lan_step_allowed(comments, connection_type,
+                                           stock_parity));
 }
 
-static Routes with_record(Mode m, const std::string& comments)
+static Routes with_record(Mode m, const std::string& comments,
+                          bool stock_parity = true)
 {
-    return pr::routes(m, pr::Entry::WithRecord, pr::lan_step_allowed(comments));
+    return pr::routes(m, pr::Entry::WithRecord,
+                      pr::lan_step_allowed(comments, "lan", stock_parity));
 }
 
 static void test_comments()
 {
-    CHECK(pr::lan_step_allowed(""));
+    CHECK(pr::lan_step_allowed("", "lan", true));
+    CHECK(!pr::lan_step_allowed("", "cloud", true));
+    CHECK(!pr::lan_step_allowed("", "farm", true));
+    CHECK(pr::lan_step_allowed("", "cloud", false));
+    CHECK(pr::lan_step_allowed("", "farm", false));
     for (const char* c : {"no_ip", "low_version", "no_sdcard", "no_password",
-                          "upload_failed", "failed(-1)"})
-        CHECK(!pr::lan_step_allowed(c));
+                          "upload_failed", "failed(-1)"}) {
+        CHECK(!pr::lan_step_allowed(c, "lan", true));
+        CHECK(!pr::lan_step_allowed(c, "lan", false));
+    }
+}
+
+// Stock parity drops LAN routes for cloud/farm connection types; the
+// upstream default routing keeps them when comments are empty.
+static void test_cloud_connection_type()
+{
+    CHECK((start_print(Mode::CloudOnly, "", "cloud", true) == Routes{R::Cloud}));
+    CHECK((start_print(Mode::TryLanFirst, "", "cloud", true) == Routes{R::Cloud}));
+    CHECK(start_print(Mode::LanOnly, "", "cloud", true).empty());
+    CHECK((start_print(Mode::TryLanFirst, "", "cloud", false) ==
+           Routes{R::Local, R::Cloud}));
+    CHECK((start_print(Mode::LanOnly, "", "farm", false) == Routes{R::Local}));
 }
 
 // Studio 2.9.2: start_print is the first and only plugin call.
@@ -104,6 +128,7 @@ static void test_error_update()
 int main()
 {
     test_comments();
+    test_cloud_connection_type();
     test_start_print_first_attempt();
     test_start_print_no_lan_step();
     test_with_record();
