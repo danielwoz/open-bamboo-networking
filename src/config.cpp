@@ -76,14 +76,14 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
     else if (key == "cloud_cn_api_host")      out.cloud_cn_api_host = val;
     else if (key == "cloud_cn_web_host")      out.cloud_cn_web_host = val;
     else if (key == "cloud_cn_mqtt_host")     out.cloud_cn_mqtt_host = val;
-    else if (key == "lan_tls_skip_verify")      out.lan_tls_skip_verify = truthy(val);
+    else if (key == "lan_tls_skip_verify")      out.lan_tls_skip_verify = truthy(val, out.lan_tls_skip_verify);
     else if (key == "cloud_mqtt_port") {
         int p = std::atoi(val.c_str());
         if (p > 0 && p <= 65535) out.cloud_mqtt_port = p;
     }
-    else if (key == "block_cloud")              out.block_cloud = truthy(val);
-    else if (key == "cloud_hide_history")       out.cloud_hide_history = truthy(val);
-    else if (key == "cloud_pushall_on_connect") out.cloud_pushall_on_connect = truthy(val);
+    else if (key == "block_cloud")              out.block_cloud = truthy(val, out.block_cloud);
+    else if (key == "cloud_hide_history")       out.cloud_hide_history = truthy(val, out.cloud_hide_history);
+    else if (key == "cloud_pushall_on_connect") out.cloud_pushall_on_connect = truthy(val, out.cloud_pushall_on_connect);
     else if (key == "cloud_print") {
         const std::string v = to_lower(val);
         if (v == "cloud_only")
@@ -100,17 +100,17 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
             out.cloud_print = CloudPrintMode::CloudOnly;
         }
     }
-    else if (key == "slim_cloud")                out.slim_cloud = truthy(val);
-    else if (key == "force_timelapse_external")  out.force_timelapse_external = truthy(val);
-    else if (key == "force_ftps")                out.force_ftps = truthy(val);
-    else if (key == "disable_camera_preview")      out.disable_camera_preview = truthy(val);
-    else if (key == "prefer_lan_over_tutk")        out.prefer_lan_over_tutk = truthy(val);
-    else if (key == "mqtt_keep_connection")        out.mqtt_keep_connection = truthy(val);
-    else if (key == "override_lan_ip")            out.override_lan_ip = truthy(val);
-    else if (key == "patch_mqtt_home_flag")        out.patch_mqtt_home_flag = truthy(val);
-    else if (key == "patch_mqtt_ipcam_file")       out.patch_mqtt_ipcam_file = truthy(val);
-    else if (key == "patch_mqtt_internal_storage") out.patch_mqtt_internal_storage = truthy(val);
-    else if (key == "filter_mqtt_hms_65543")       out.filter_mqtt_hms_65543 = truthy(val);
+    else if (key == "slim_cloud")                out.slim_cloud = truthy(val, out.slim_cloud);
+    else if (key == "force_timelapse_external")  out.force_timelapse_external = truthy(val, out.force_timelapse_external);
+    else if (key == "force_ftps")                out.force_ftps = truthy(val, out.force_ftps);
+    else if (key == "disable_camera_preview")      out.disable_camera_preview = truthy(val, out.disable_camera_preview);
+    else if (key == "prefer_lan_over_tutk")        out.prefer_lan_over_tutk = truthy(val, out.prefer_lan_over_tutk);
+    else if (key == "mqtt_keep_connection")        out.mqtt_keep_connection = truthy(val, out.mqtt_keep_connection);
+    else if (key == "override_lan_ip")            out.override_lan_ip = truthy(val, out.override_lan_ip);
+    else if (key == "patch_mqtt_home_flag")        out.patch_mqtt_home_flag = truthy(val, out.patch_mqtt_home_flag);
+    else if (key == "patch_mqtt_ipcam_file")       out.patch_mqtt_ipcam_file = truthy(val, out.patch_mqtt_ipcam_file);
+    else if (key == "patch_mqtt_internal_storage") out.patch_mqtt_internal_storage = truthy(val, out.patch_mqtt_internal_storage);
+    else if (key == "filter_mqtt_hms_65543")       out.filter_mqtt_hms_65543 = truthy(val, out.filter_mqtt_hms_65543);
     else if (key == "slicer_key_pem")               out.slicer_key_pem = val;
     else if (key == "slicer_cert_pem")             out.slicer_cert_pem = val;
     else if (key == "slicer_crl_pem")              out.slicer_crl_pem = val;
@@ -179,8 +179,8 @@ std::filesystem::path config_path(const std::string& config_dir)
 bool truthy(const std::string& val, bool fallback)
 {
     const std::string lc = to_lower(val);
-    if (lc == "1" || lc == "true" || lc == "yes") return true;
-    if (lc == "0" || lc == "false" || lc == "no") return false;
+    if (lc == "1" || lc == "true" || lc == "yes" || lc == "on") return true;
+    if (lc == "0" || lc == "false" || lc == "no" || lc == "off") return false;
     return fallback;
 }
 
