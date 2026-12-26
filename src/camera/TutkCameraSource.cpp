@@ -31,8 +31,7 @@ bool jpeg_dimensions(const uint8_t* data, size_t size, int& width, int& height)
     return false;
 }
 
-// Covers the whole connect path: LAN search, relay fallback, DTLS and the
-// login retries before the printer starts streaming.
+constexpr auto kConnectTimeout   = std::chrono::seconds(15);
 constexpr auto kFirstFrameTimeout = std::chrono::seconds(15);
 
 } // namespace
@@ -43,46 +42,82 @@ TutkCameraSource::~TutkCameraSource() { close(); }
 
 void TutkCameraSource::push_frame(const uint8_t* data, int len, int64_t pts_us, bool keyframe)
 {
-    VideoFrame f;
-    f.nal_data.assign(data, data + len);
-    f.pts_us      = pts_us;
-    f.is_keyframe = keyframe;
+    tutk::FrameCallback ctrl_cb;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!codec_known_) {
-            codec_known_ = true;
-            if (len >= 2 && data[0] == 0xff && data[1] == 0xd8) {
-                codec_ = Codec::MotionJpeg;
-                jpeg_dimensions(data, (size_t)len, width_, height_);
-            } else {
-                h264::ParameterSets ps;
-                h264::SpsGeometry   geo;
-                h264::extract_parameter_sets(data, (size_t)len, &ps);
-                if (!ps.sps.empty() && h264::parse_sps_geometry(ps.sps.data(), ps.sps.size(), &geo)) {
-                    width_  = geo.width;
-                    height_ = geo.height;
+        if (ctrl_active_.load() && ctrl_cb_) {
+            ctrl_cb = ctrl_cb_;
+        } else {
+            VideoFrame f;
+            f.nal_data.assign(data, data + len);
+            f.pts_us      = pts_us;
+            f.is_keyframe = keyframe;
+            if (!codec_known_) {
+                codec_known_ = true;
+                if (len >= 2 && data[0] == 0xff && data[1] == 0xd8) {
+                    codec_ = Codec::MotionJpeg;
+                    jpeg_dimensions(data, (size_t)len, width_, height_);
+                } else {
+                    h264::ParameterSets ps;
+                    h264::SpsGeometry   geo;
+                    h264::extract_parameter_sets(data, (size_t)len, &ps);
+                    if (!ps.sps.empty() && h264::parse_sps_geometry(ps.sps.data(), ps.sps.size(), &geo)) {
+                        width_  = geo.width;
+                        height_ = geo.height;
+                    }
                 }
             }
+            if (frames_.size() >= kMaxQueuedFrames) frames_.pop_front();
+            frames_.push_back(std::move(f));
+            cv_.notify_one();
+            return;
         }
-        if (frames_.size() >= kMaxQueuedFrames) frames_.pop_front();
-        frames_.push_back(std::move(f));
     }
-    cv_.notify_one();
+    ctrl_cb(data, len, pts_us, keyframe);
 }
 
-bool TutkCameraSource::open()
+bool TutkCameraSource::connect()
+{
+    if (connected_.load() && session_.is_connected()) return true;
+    if (!session_.is_joined()) {
+        if (!parse_tutk_url(url_, params_)) {
+            OBN_WARN("camera: malformed TUTK URL");
+            return false;
+        }
+        session_.join(params_, [this](const uint8_t* d, int n, int64_t pts, bool key) {
+            push_frame(d, n, pts, key);
+        });
+    }
+    const int timeout_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(kConnectTimeout).count());
+    if (!session_.wait_connected(timeout_ms)) {
+        OBN_WARN("camera: TUTK connect/login failed uid=%.20s", params_.uid.c_str());
+        session_.leave();
+        connected_.store(false);
+        return false;
+    }
+    connected_.store(true);
+    OBN_INFO("camera: TUTK connected uid=%.20s", params_.uid.c_str());
+    return true;
+}
+
+bool TutkCameraSource::start_stream()
 {
     if (open_.load()) return true;
-    if (!parse_tutk_url(url_, params_)) {
-        OBN_WARN("camera: malformed TUTK URL");
+    if (ctrl_active_.load()) {
+        OBN_WARN("camera: TUTK session is already in file-browser mode");
+        return false;
+    }
+    if (!connected_.load() || !session_.is_connected()) {
+        if (!connect()) return false;
+    }
+    if (!session_.begin_video()) {
+        OBN_WARN("camera: TUTK video start failed uid=%.20s", params_.uid.c_str());
         return false;
     }
 
-    session_.join(params_, [this](const uint8_t* d, int n, int64_t pts, bool key) {
-        push_frame(d, n, pts, key);
-    });
-
-    // The session gives up without notifying us, so poll its state as well.
+    // Wait for the first frame like stock Bambu_StartStream; the session
+    // gives up without notifying us, so poll its state as well.
     const auto deadline = std::chrono::steady_clock::now() + kFirstFrameTimeout;
     std::unique_lock<std::mutex> lk(mu_);
     while (frames_.empty() && session_.is_joined() &&
@@ -93,22 +128,71 @@ bool TutkCameraSource::open()
     if (!got) {
         OBN_WARN("camera: TUTK stream did not start uid=%.20s", params_.uid.c_str());
         session_.leave();
+        connected_.store(false);
         return false;
     }
 
     open_.store(true);
+    const StreamInfo si = info();
     OBN_INFO("camera: TUTK stream open uid=%.20s codec=%s",
-             params_.uid.c_str(), codec_ == Codec::MotionJpeg ? "MJPEG" : "H.264");
+             params_.uid.c_str(), si.codec == Codec::MotionJpeg ? "MJPEG" : "H.264");
     return true;
+}
+
+bool TutkCameraSource::open()
+{
+    if (open_.load()) return true;
+    return connect() && start_stream();
+}
+
+bool TutkCameraSource::start_ctrl(tutk::FrameCallback cb)
+{
+    if (!connected_.load() || !session_.is_connected()) {
+        if (!connect()) return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ctrl_cb_ = std::move(cb);
+    }
+    ctrl_active_.store(true);
+    if (!session_.begin_ctrl()) {
+        OBN_WARN("camera: TUTK file-browser session needs the framed transport uid=%.20s",
+                 params_.uid.c_str());
+        ctrl_active_.store(false);
+        std::lock_guard<std::mutex> lk(mu_);
+        ctrl_cb_ = nullptr;
+        return false;
+    }
+    OBN_INFO("camera: TUTK file-browser session ready uid=%.20s", params_.uid.c_str());
+    return true;
+}
+
+bool TutkCameraSource::send_ctrl(const std::string& json)
+{
+    if (!ctrl_active_.load()) return false;
+    return session_.send_ctrl(json);
+}
+
+bool TutkCameraSource::is_connected() const
+{
+    return connected_.load() && session_.is_connected();
+}
+
+bool TutkCameraSource::is_joined() const
+{
+    return session_.is_joined();
 }
 
 void TutkCameraSource::close()
 {
     open_.store(false);
+    connected_.store(false);
+    ctrl_active_.store(false);
     session_.leave();
     std::lock_guard<std::mutex> lk(mu_);
     frames_.clear();
     codec_known_ = false;
+    ctrl_cb_ = nullptr;
 }
 
 bool TutkCameraSource::is_open() const

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -433,16 +434,20 @@ struct LinkState {
 
 struct TutkSession::Impl {
     std::atomic<bool> joined{false};
+    std::atomic<bool> connected{false};
     std::atomic<bool> ready{false};
+    std::atomic<bool> video_active{false};
+    std::atomic<bool> ctrl_active{false};
+    std::atomic<bool> framed{true};
+    std::mutex        state_mu;
+    std::condition_variable state_cv;
     std::thread       worker;
     FrameCallback     cb;
-    Mode              mode = Mode::Video;
     std::mutex        ctrl_mu;
     std::deque<std::string> ctrl_out;
     IotcConn          conn{};
     uint16_t          out_seq       = 1;
     uint16_t          ioctrl_index  = 0;
-    bool              framed        = true;
     uint32_t          login_nonce   = 0;
     LinkState         link;
     Clock::time_point started;
@@ -485,8 +490,9 @@ void TutkSession::Impl::put_header(uint8_t* pkt, uint8_t type, uint8_t flag)
 
 void TutkSession::Impl::send_login(const TutkSessionParams& p)
 {
-    auto a = build_av_login(0x00, framed ? login_nonce : out_seq++, framed, p.passwd, p.uid);
-    auto b = build_av_login(0x20, framed ? login_nonce + 1 : out_seq++, framed, p.passwd, p.uid);
+    const bool f = framed.load();
+    auto a = build_av_login(0x00, f ? login_nonce : out_seq++, f, p.passwd, p.uid);
+    auto b = build_av_login(0x20, f ? login_nonce + 1 : out_seq++, f, p.passwd, p.uid);
     send(a.data(), a.size());
     send(b.data(), b.size());
 }
@@ -495,12 +501,13 @@ void TutkSession::Impl::send_login(const TutkSessionParams& p)
 // Legacy: the body follows the 8-byte AV header directly.
 void TutkSession::Impl::send_ioctrl(uint32_t io_type, const uint8_t* data, size_t len)
 {
-    const size_t hdr = framed ? 16 : 8;
+    const bool f = framed.load();
+    const size_t hdr = f ? 16 : 8;
     OBN_TRACE("tutk: IOCtrl 0x%x out, %zu bytes: %s", io_type, len,
               obn::log::hexdump(data, len, 256).c_str());
-    const auto body = build_ioctrl_body(io_type, data, len, framed ? ioctrl_index++ : 0);
+    const auto body = build_ioctrl_body(io_type, data, len, f ? ioctrl_index++ : 0);
     std::vector<uint8_t> pkt(hdr + body.size(), 0);
-    put_header(pkt.data(), framed ? kTypeFramed : 0x00, framed ? 0 : 0x70);
+    put_header(pkt.data(), f ? kTypeFramed : 0x00, f ? 0 : 0x70);
     memcpy(pkt.data() + hdr, body.data(), body.size());
     send(pkt.data(), pkt.size());
 }
@@ -529,16 +536,16 @@ void TutkSession::Impl::drain_ctrl()
 // is requested on both channels like before.
 void TutkSession::Impl::send_start()
 {
-    if (mode == Mode::Ctrl) return;
+    if (ctrl_active.load()) return;
     send_channel_ioctrl(kIoTypeIpcamStart, 0);
-    if (!framed) send_channel_ioctrl(kIoTypeIpcamStart, 1);
+    if (!framed.load()) send_channel_ioctrl(kIoTypeIpcamStart, 1);
 }
 
 void TutkSession::Impl::send_stop()
 {
-    if (mode == Mode::Ctrl) return;
+    if (ctrl_active.load()) return;
     send_channel_ioctrl(kIoTypeIpcamStop, 0);
-    if (!framed) send_channel_ioctrl(kIoTypeIpcamStop, 1);
+    if (!framed.load()) send_channel_ioctrl(kIoTypeIpcamStop, 1);
 }
 
 // Legacy 20-byte transport acknowledgement (type 0x0b) for a packet whose
@@ -622,7 +629,7 @@ void TutkSession::Impl::deliver(const uint8_t* data, size_t len, bool keyframe)
     if (!cb || len == 0) return;
     int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(
         Clock::now() - started).count();
-    OBN_TRACE("tutk: %s %zu bytes%s at %lld us", mode == Mode::Ctrl ? "ctrl reply" : "frame",
+    OBN_TRACE("tutk: %s %zu bytes%s at %lld us", ctrl_active.load() ? "ctrl reply" : "frame",
               len, keyframe ? " (key)" : "", static_cast<long long>(pts_us));
     cb(data, (int)len, pts_us, keyframe);
 }
@@ -682,8 +689,8 @@ int TutkSession::Impl::connect(const TutkSessionParams& p)
         if (open_path(p) != 0) {
             OBN_WARN("tutk: printer unreachable over LAN and relay (attempt %d/3)", attempt);
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                        continue;
-                    }
+            continue;
+        }
         if (!conn.is_lan) path = conn.is_relay ? "relay" : "p2p";
         OBN_INFO("tutk: connected via %s (attempt %d/3)", path, attempt);
 
@@ -691,8 +698,8 @@ int TutkSession::Impl::connect(const TutkSessionParams& p)
             OBN_WARN("tutk: DTLS handshake failed (attempt %d/3)", attempt);
             iotc_close(&conn);
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                    continue;
-                }
+            continue;
+        }
 
         out_seq      = 1;
         ioctrl_index = 0;
@@ -701,30 +708,45 @@ int TutkSession::Impl::connect(const TutkSessionParams& p)
         send_login(p);
 
         // The printer echoes our capability block when it speaks the framed
-        // transport; anything else means the legacy stream.
-        uint8_t resp[512];
-        int n = iotc_recv_app_data(&conn, resp, sizeof(resp), 800);
-        if (n >= 40 && resp[0] == 0x00 && resp[1] == 0x21) {
-            if (framed && get_le32(resp + 36) == 0) {
-                if (mode == Mode::Ctrl) {
-                    OBN_WARN("tutk: printer has no framed transport, no file browser over TUTK");
-                    return -2;
+        // transport; anything else means the legacy stream. Wait for the
+        // AV login reply before reporting the session connected.
+        bool login_accepted = false;
+        const auto login_deadline = Clock::now() + std::chrono::milliseconds(1500);
+        while (!login_accepted && joined.load() && Clock::now() < login_deadline) {
+            uint8_t resp[512];
+            const int remaining = static_cast<int>(std::chrono::duration_cast<
+                std::chrono::milliseconds>(login_deadline - Clock::now()).count());
+            if (remaining <= 0) break;
+            int n = iotc_recv_app_data(&conn, resp, sizeof(resp),
+                                       std::min(remaining, 200));
+            if (n < 0) {
+                OBN_WARN("tutk: session receive failed during login (%d)", n);
+                break;
+            }
+            if (n >= 40 && resp[0] == 0x00 && resp[1] == 0x21) {
+                if (framed.load() && get_le32(resp + 36) == 0) {
+                    OBN_INFO("tutk: printer has no framed transport, using the legacy stream");
+                    framed.store(false);
+                    send_login(p);
+                    login_accepted = true;
+                } else {
+                    OBN_DEBUG("tutk: AV login accepted (%s)",
+                              framed.load() ? "framed" : "legacy");
+                    login_accepted = true;
                 }
-                OBN_INFO("tutk: printer has no framed transport, using the legacy stream");
-                framed = false;
-                send_login(p);
-            } else {
-                OBN_DEBUG("tutk: AV login accepted (%s)", framed ? "framed" : "legacy");
-                if (mode == Mode::Ctrl) ready.store(true);
             }
         }
-        if (framed) {
+        if (!login_accepted) {
+            OBN_WARN("tutk: AV login not accepted (attempt %d/3)", attempt);
+            iotc_close(&conn);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            continue;
+        }
+
+        if (framed.load()) {
             send_probe();
-            send_start();
             send_heartbeat();
             link.last_hb = link.last_probe = Clock::now();
-        } else {
-            send_start();
         }
         return 0;
     }
@@ -879,16 +901,17 @@ int TutkSession::Impl::receive(const TutkSessionParams& p)
     auto     last_stats     = last_retry;
     std::vector<uint8_t> buf(65536);
 
-    frames_q.any_frame = mode == Mode::Ctrl;
+    const bool ctrl_mode = ctrl_active.load();
+    frames_q.any_frame = ctrl_mode;
     auto emit = [&](const uint8_t* data, size_t len, bool key) {
-        if (++frames == 1 && mode == Mode::Video)
+        if (++frames == 1 && !ctrl_mode)
             OBN_INFO("tutk: first video frame (%zu bytes)", len);
         deliver(data, len, key);
     };
 
     while (joined.load()) {
         const auto now = Clock::now();
-        if (mode == Mode::Ctrl) {
+        if (ctrl_mode) {
             if (!ready.load() && now - last_retry >= std::chrono::milliseconds(1500)) {
                 if (++retries > 5) {
                     OBN_WARN("tutk: ctrl login not accepted after %d attempts", retries - 1);
@@ -917,7 +940,7 @@ int TutkSession::Impl::receive(const TutkSessionParams& p)
             OBN_WARN("tutk: video stalled for 5 s");
             return -4;
         }
-        if (framed) tick_link();
+        if (framed.load()) tick_link();
         if (now - last_stats >= std::chrono::seconds(10)) {
             last_stats = now;
             OBN_DEBUG("tutk: %d frames, %d packets recovered, %d lost, %d frames dropped",
@@ -935,7 +958,7 @@ int TutkSession::Impl::receive(const TutkSessionParams& p)
         const uint8_t* pkt = buf.data();
         if (get_le16(pkt + 2) != kAvVersion) continue;
 
-        if (!framed) {
+        if (!framed.load()) {
             handle_legacy(pkt, (size_t)n, legacy, ack_count, frames, start_triggers);
             continue;
         }
@@ -943,7 +966,7 @@ int TutkSession::Impl::receive(const TutkSessionParams& p)
         ++link.rx_since_ack;
         switch (pkt[0]) {
         case 0x00:
-            if (pkt[1] == 0x21 && mode == Mode::Ctrl && !ready.exchange(true))
+            if (pkt[1] == 0x21 && ctrl_mode && !ready.exchange(true))
                 OBN_DEBUG("tutk: AV login accepted (ctrl)");
             break;
         case kTypeFramed:
@@ -972,51 +995,150 @@ int TutkSession::Impl::receive(const TutkSessionParams& p)
 
 void TutkSession::Impl::run(const TutkSessionParams& p)
 {
+    bool established = false;
     for (int attempt = 1; attempt <= 5 && joined.load(); ++attempt) {
         const int rc = connect(p);
         if (rc == 0) {
-            if (receive(p) == 0) break;
-            OBN_WARN("tutk: reconnecting (%d/5)", attempt);
-        } else if (rc == -2) {
+            established = true;
             break;
-        } else {
-            OBN_ERROR("tutk: could not establish a session (%d/5)", attempt);
         }
+        OBN_ERROR("tutk: could not establish a session (%d/5)", attempt);
+        iotc_close(&conn);
+        if (!joined.load()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    if (!established) {
+        iotc_close(&conn);
+        connected.store(false);
+        ready.store(false);
+        joined.store(false);
+        state_cv.notify_all();
+        return;
+    }
+
+    connected.store(true);
+    state_cv.notify_all();
+
+    // Bambu_Open connects and logs in; the direction (video or CTRL) is only
+    // known when Bambu_StartStream or Bambu_StartStreamEx is called.
+    {
+        std::unique_lock<std::mutex> lk(state_mu);
+        state_cv.wait(lk, [this] {
+            return !joined.load() || video_active.load() || ctrl_active.load();
+        });
+    }
+    if (!joined.load()) {
+        iotc_close(&conn);
+        connected.store(false);
+        ready.store(false);
+        joined.store(false);
+        state_cv.notify_all();
+        return;
+    }
+
+    for (int attempt = 1; attempt <= 5 && joined.load(); ++attempt) {
+        if (attempt > 1) {
+            ready.store(false);
+            iotc_close(&conn);
+            const int rc = connect(p);
+            if (rc != 0) {
+                OBN_ERROR("tutk: could not re-establish a session (%d/5)", attempt);
+                if (!joined.load()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                continue;
+            }
+        }
+        if (ctrl_active.load()) {
+            ready.store(true);
+        } else if (video_active.load()) {
+            send_start();
+        }
+        const int rrc = receive(p);
+        if (rrc == 0) break;
+        OBN_WARN("tutk: reconnecting (%d/5)", attempt);
+        ready.store(false);
         iotc_close(&conn);
         if (!joined.load()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
     iotc_close(&conn);
+    connected.store(false);
     ready.store(false);
     joined.store(false);
+    state_cv.notify_all();
 }
 
 TutkSession::TutkSession() : impl_(std::make_unique<Impl>()) {}
 
 TutkSession::~TutkSession() { leave(); }
 
-void TutkSession::join(const TutkSessionParams& params, FrameCallback cb, Mode mode)
+void TutkSession::join(const TutkSessionParams& params, FrameCallback cb)
 {
     leave();
     impl_->cb      = std::move(cb);
-    impl_->mode    = mode;
     impl_->started = Clock::now();
-    impl_->framed  = true;
+    impl_->framed.store(true);
+    impl_->connected.store(false);
+    impl_->ready.store(false);
+    impl_->video_active.store(false);
+    impl_->ctrl_active.store(false);
     {
         std::lock_guard<std::mutex> lk(impl_->ctrl_mu);
         impl_->ctrl_out.clear();
     }
     impl_->joined.store(true);
-    OBN_INFO("tutk: starting %s session uid=%.20s",
-             mode == Mode::Ctrl ? "file-browser" : "video", params.uid.c_str());
+    OBN_INFO("tutk: starting session uid=%.20s", params.uid.c_str());
     impl_->worker = std::thread([this, params] { impl_->run(params); });
+}
+
+bool TutkSession::wait_connected(int timeout_ms)
+{
+    std::unique_lock<std::mutex> lk(impl_->state_mu);
+    impl_->state_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+        return impl_->connected.load() || !impl_->joined.load();
+    });
+    return impl_->connected.load() && impl_->joined.load();
+}
+
+bool TutkSession::begin_video()
+{
+    if (!impl_->connected.load() || !impl_->joined.load() || impl_->ctrl_active.load())
+        return false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        impl_->video_active.store(true);
+    }
+    impl_->state_cv.notify_all();
+    return true;
+}
+
+bool TutkSession::begin_ctrl()
+{
+    if (!impl_->connected.load() || !impl_->joined.load() || !impl_->framed.load() ||
+        impl_->video_active.load())
+        return false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        impl_->ctrl_active.store(true);
+    }
+    impl_->state_cv.notify_all();
+    return true;
+}
+
+bool TutkSession::is_joined() const { return impl_->joined.load(); }
+
+bool TutkSession::is_connected() const
+{
+    return impl_->joined.load() && impl_->connected.load();
 }
 
 bool TutkSession::is_ready() const { return impl_->joined.load() && impl_->ready.load(); }
 
 bool TutkSession::send_ctrl(const std::string& json)
 {
-    if (json.empty() || json.size() > kMaxCtrlLen || !impl_->joined.load()) return false;
+    if (json.empty() || json.size() > kMaxCtrlLen || !impl_->joined.load() ||
+        !impl_->ctrl_active.load())
+        return false;
     std::lock_guard<std::mutex> lk(impl_->ctrl_mu);
     impl_->ctrl_out.push_back(json);
     return true;
@@ -1027,10 +1149,9 @@ void TutkSession::leave()
     // The worker owns the connection: it notices the flag within one receive
     // step, stops the stream and closes the socket itself.
     impl_->joined.store(false);
+    impl_->state_cv.notify_all();
     if (impl_->worker.joinable()) impl_->worker.join();
 }
-
-bool TutkSession::is_joined() const { return impl_->joined.load(); }
 
 } // namespace tutk
 } // namespace camera
