@@ -71,6 +71,7 @@ asserts the returned `reply.file_lists` (name+size) and that `keep_for_type(mode
 | linux | 02.07.00.50 | lan       | h2s     | ssdp_discovery    | genuine NOTIFY on UDP :2021; `parse` → device-info JSON + live `Discovery` listener |
 | linux | 02.07.00.50 | lan       | h2d     | ssdp_discovery    | as H2S, dual-nozzle O1D model |
 | linux | 02.07.00.50 | lan       | a1      | ssdp_discovery    | A1 firmware variant: uppercase `HOST` :1900, `DevSignal`, no `NTS`/`DevInf` |
+| linux | 02.09.02.50 | cloud     | h2s     | cloud_mqtt_session | TLS broker mock: CONNECT fields, `user/.../request` + `device/.../report` subscriptions, `on_printer_connected` at the device SUBACK (bare dev id), explicit `pushall` (no autonomous kickstart), QoS-1 `app_cert_list`/`app_cert_install` with sequence ids `20000`/`20001`, ordered unsubscribes |
 
 **Diffing the two start_print traces** shows the entire cloud_lan-vs-cloud contract delta: the
 `ftp://`-placeholder PATCH and `GET /my/setting` are cloud_lan-only, and `create_task.mode` flips
@@ -98,7 +99,11 @@ ctest --test-dir build -R wire_ --output-on-failure
 ```
 
 Drivers today (all green): `login`, `preset_sync`, `preset_write`, `filament_manager`,
-`start_print`. The `start_print` driver reads a `driver` block from the fixture (the
+`start_print`, `device_command`, `storage_list`, `ctrl_storage_list`, `ssdp_discovery`, and the
+cloud MQTT wire driver `cloud_mqtt_session` (against `lanmock::TlsBrokerMock`, asserting CONNECT,
+subscription order/QoS, SUBACK-driven `on_printer_connected`, publish QoS/payloads including
+sequence ids `20000`/`20001`, pushall suppression and unsubscribe order). The `start_print`
+driver reads a `driver` block from the fixture (the
 `PrintParams` inputs), drives the full `run_cloud_print_job` HTTP pipeline against the mock, and
 asserts the exact `create_task` body via `test_build_task_body` (so `mode=lan_file` and the ams
 mapping arrays are checked precisely). Each `start_print` leaf ships the genuine sliced 3mf it

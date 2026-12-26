@@ -982,6 +982,258 @@ static void drive_ssdp(const Fixture& fx) {
     std::fprintf(stderr, "SSDP discovery OK (parse + live listener on :%d)\n", port);
 }
 
+// Cloud MQTT session wire contract: drives the OSS Agent cloud session against
+// a local TLS broker mock with stock_parity on and asserts CONNECT fields,
+// subscription order/QoS, security-frame QoS, absence of an autonomous pushall,
+// and teardown unsubscriptions against the fixture's driver block.
+template <class Pred>
+static bool mqtt_wait(Pred pred, int ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+}
+
+static bool mqtt_has_sub(const lanmock::TlsBrokerMock& b, const std::string& topic) {
+    for (const auto& t : b.subscriptions()) if (t == topic) return true;
+    return false;
+}
+
+static bool mqtt_has_unsub(const lanmock::TlsBrokerMock& b, const std::string& topic) {
+    for (const auto& t : b.unsubscriptions()) if (t == topic) return true;
+    return false;
+}
+
+static bool mqtt_has_pub(const lanmock::TlsBrokerMock& b, const std::string& topic,
+                         const std::string& needle) {
+    for (const auto& p : b.pubs())
+        if (p.topic == topic && p.payload.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+static void drive_cloud_mqtt_session(const Fixture& fx, const std::string& dir) {
+    const obn::json::Value& d = fx.driver;
+    const std::string user_id = d.find("user_id").as_string();
+    const std::string dev_id  = d.find("dev_id").as_string();
+    const std::string pushall = d.find("pushall_payload").as_string();
+    if (user_id.empty() || dev_id.empty() || pushall.empty()) {
+        FAILF("[cloud_mqtt_session] fixture driver missing user_id/dev_id/pushall_payload");
+        return;
+    }
+    const std::string user_topic   = "user/u_" + user_id + "/request";
+    const std::string report_topic = "device/" + dev_id + "/report";
+    const std::string request_topic= "device/" + dev_id + "/request";
+
+    const std::string crt = dir + "/cloud_mock.crt";
+    const std::string key = dir + "/cloud_mock.key";
+    { std::ofstream(crt) << kMockCertPem; std::ofstream(key) << kMockKeyPem; }
+    lanmock::TlsBrokerMock broker(crt, key, 0);
+    if (broker.port() <= 0) { FAILF("[cloud_mqtt_session] TLS broker did not start"); return; }
+
+    {
+        std::ofstream cf(dir + "/obn.conf");
+        cf << "log_level = error\n"
+           << "log_stderr = 0\n"
+           << "cloud_global_api_host = http://127.0.0.1:1\n"
+           << "cloud_global_mqtt_host = 127.0.0.1\n"
+           << "cloud_mqtt_port = " << broker.port() << "\n"
+           << "lan_tls_skip_verify = 1\n"
+           << "stock_parity = 1\n"
+           << "cloud_pushall_on_connect = 1\n"
+           << "block_cloud = 0\n";
+    }
+    (void)obn::config::load_or_create(dir);
+
+    {
+        obn::auth::Store store(dir + "/obn.auth.json");
+        obn::auth::Session s;
+        s.region       = "GLOBAL";
+        s.access_token = "synthetic-token";
+        s.user_id      = user_id;
+        s.expires_at   = std::chrono::system_clock::now() +
+                         std::chrono::hours(24 * 365 * 10);
+        store.set(s);
+    }
+
+    obn::Agent a(dir);
+    a.set_config_dir(dir);
+    std::mutex pc_mu;
+    int pc_calls = 0;
+    std::string pc_topic;
+    a.set_on_printer_connected_fn([&](std::string t) {
+        std::lock_guard<std::mutex> lk(pc_mu);
+        ++pc_calls;
+        pc_topic = std::move(t);
+    });
+    if (a.connect_cloud() != BAMBU_NETWORK_SUCCESS) {
+        FAILF("[cloud_mqtt_session] connect_cloud failed");
+        return;
+    }
+    if (!mqtt_wait([&] { return broker.got_connack(); })) {
+        FAILF("[cloud_mqtt_session] broker did not complete CONNACK");
+        return;
+    }
+
+    // CONNECT fields.
+    const obn::json::Value conn_exp = d.find("connect");
+    const std::string cid_prefix = conn_exp.find("client_id_prefix").as_string();
+    const std::string cid = broker.client_id();
+    if (!cid_prefix.empty() && cid.rfind(cid_prefix, 0) != 0)
+        FAILF("[connect] client_id expected prefix '%s', got '%s'",
+              cid_prefix.c_str(), cid.c_str());
+    const int cid_len = (int)conn_exp.find("client_id_len").as_int();
+    if (cid_len > 0 && (int)cid.size() != cid_len)
+        FAILF("[connect] client_id len expected %d, got %zu", cid_len, cid.size());
+    if (cid.size() >= cid_prefix.size() + 4) {
+        const std::string suffix = cid.substr(cid_prefix.size());
+        bool hex = suffix.size() == 4;
+        for (char ch : suffix)
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) hex = false;
+        if (!hex)
+            FAILF("[connect] client_id suffix expected 4 lowercase hex chars, got '%s'",
+                  suffix.c_str());
+    }
+    if (broker.username() != conn_exp.find("username").as_string())
+        FAILF("[connect] username expected '%s', got '%s'",
+              conn_exp.find("username").as_string().c_str(), broker.username().c_str());
+    if (broker.keepalive() != (int)conn_exp.find("keepalive").as_int())
+        FAILF("[connect] keepalive expected %d, got %d",
+              (int)conn_exp.find("keepalive").as_int(), broker.keepalive());
+    if (broker.clean_session() != conn_exp.find("clean_session").as_bool())
+        FAILF("[connect] clean_session mismatch");
+    if (broker.will() != conn_exp.find("will").as_bool())
+        FAILF("[connect] will flag mismatch");
+    if (broker.proto_level() != (int)conn_exp.find("proto_level").as_int())
+        FAILF("[connect] protocol level expected %d, got %d",
+              (int)conn_exp.find("proto_level").as_int(), broker.proto_level());
+
+    // User-channel subscription on CONNACK, then device subscription.
+    if (!mqtt_wait([&] { return mqtt_has_sub(broker, user_topic); })) {
+        FAILF("[cloud_mqtt_session] user channel '%s' was not subscribed", user_topic.c_str());
+        return;
+    }
+    if (a.cloud_add_subscribe({dev_id}) != BAMBU_NETWORK_SUCCESS) {
+        FAILF("[cloud_mqtt_session] cloud_add_subscribe failed");
+        return;
+    }
+    if (!mqtt_wait([&] { return mqtt_has_sub(broker, report_topic); })) {
+        FAILF("[cloud_mqtt_session] device report topic '%s' was not subscribed", report_topic.c_str());
+        return;
+    }
+    {
+        const obn::json::Value sub_exp = d.find("subscriptions");
+        const auto got     = broker.subscriptions();
+        const auto got_qos = broker.subscription_qos();
+        if (sub_exp.is_array()) {
+            const auto& ea = sub_exp.as_array();
+            if (got.size() != ea.size())
+                FAILF("[subscriptions] expected %zu, got %zu", ea.size(), got.size());
+            for (size_t i = 0; i < ea.size() && i < got.size(); ++i) {
+                const std::string want = ea[i].find("topic").as_string();
+                if (!want.empty() && got[i] != want)
+                    FAILF("[subscriptions] step %zu topic expected '%s', got '%s'",
+                          i, want.c_str(), got[i].c_str());
+                const int want_qos = (int)ea[i].find("qos").as_int();
+                if (i < got_qos.size() && got_qos[i] != want_qos)
+                    FAILF("[subscriptions] step %zu qos expected %d, got %d",
+                          i, want_qos, got_qos[i]);
+            }
+        }
+    }
+
+    // Stock 02.09.02.50 fires on_printer_connected at the device report
+    // SUBACK, before any report, with the bare dev id.
+    if (!mqtt_wait([&] {
+            std::lock_guard<std::mutex> lk(pc_mu);
+            return pc_calls == 1;
+        }))
+        FAILF("[cloud_mqtt_session] on_printer_connected did not fire after device SUBACK");
+    {
+        std::lock_guard<std::mutex> lk(pc_mu);
+        if (pc_topic != dev_id)
+            FAILF("[cloud_mqtt_session] on_printer_connected topic expected '%s', got '%s'",
+                  dev_id.c_str(), pc_topic.c_str());
+    }
+
+    // No autonomous pushall after add_subscribe under stock_parity.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    for (const auto& p : broker.pubs())
+        if (p.payload.find("\"command\":\"pushall\"") != std::string::npos)
+            FAILF("[cloud_mqtt_session] autonomous pushall published before the slicer request");
+
+    if (a.cloud_send_message(dev_id, pushall, /*qos=*/0) != BAMBU_NETWORK_SUCCESS) {
+        FAILF("[cloud_mqtt_session] cloud_send_message(pushall) failed");
+        return;
+    }
+    if (!mqtt_wait([&] { return mqtt_has_pub(broker, request_topic, "\"command\":\"pushall\""); }))
+        FAILF("[cloud_mqtt_session] explicit pushall not published");
+
+    if (!a.request_app_cert_list(dev_id))
+        FAILF("[cloud_mqtt_session] request_app_cert_list failed");
+    if (!mqtt_wait([&] { return mqtt_has_pub(broker, request_topic, "\"command\":\"app_cert_list\""); }))
+        FAILF("[cloud_mqtt_session] app_cert_list not published");
+    if (!a.request_app_cert_install(dev_id))
+        FAILF("[cloud_mqtt_session] request_app_cert_install failed");
+    if (!mqtt_wait([&] { return mqtt_has_pub(broker, request_topic, "\"command\":\"app_cert_install\""); }))
+        FAILF("[cloud_mqtt_session] app_cert_install not published");
+
+    // Client publish sequence, topic, QoS and payload structure.
+    {
+        const obn::json::Value pub_exp = d.find("publishes");
+        const auto got = broker.pubs();
+        if (pub_exp.is_array()) {
+            const auto& ea = pub_exp.as_array();
+            if (got.size() != ea.size())
+                FAILF("[publishes] expected %zu, got %zu", ea.size(), got.size());
+            for (size_t i = 0; i < ea.size() && i < got.size(); ++i) {
+                const std::string id = "publish:" + std::to_string(i);
+                const std::string want_topic = ea[i].find("topic").as_string();
+                if (!want_topic.empty() && got[i].topic != want_topic)
+                    FAILF("[%s] topic expected '%s', got '%s'", id.c_str(),
+                          want_topic.c_str(), got[i].topic.c_str());
+                const obn::json::Value q = ea[i].find("qos");
+                if (!q.is_null() && got[i].qos != (int)q.as_int())
+                    FAILF("[%s] qos expected %d, got %d", id.c_str(),
+                          (int)q.as_int(), got[i].qos);
+                const obn::json::Value bj = ea[i].find("payload_json");
+                if (!bj.is_null()) {
+                    std::string perr;
+                    auto gv = obn::json::parse(got[i].payload, &perr);
+                    if (!gv) FAILF("[%s] payload not JSON: %s", id.c_str(), perr.c_str());
+                    else check_body_obj(id, bj, *gv, "");
+                }
+            }
+        }
+    }
+
+    // Teardown: device UNSUBSCRIBE, then user-channel UNSUBSCRIBE, in order.
+    if (a.cloud_del_subscribe({dev_id}) != BAMBU_NETWORK_SUCCESS)
+        FAILF("[cloud_mqtt_session] cloud_del_subscribe failed");
+    if (!mqtt_wait([&] { return mqtt_has_unsub(broker, report_topic); }))
+        FAILF("[unsubscribe] device report topic was not unsubscribed");
+    a.disconnect_cloud();
+    if (!mqtt_wait([&] { return mqtt_has_unsub(broker, user_topic); }))
+        FAILF("[unsubscribe] user channel was not unsubscribed before DISCONNECT");
+    {
+        const obn::json::Value unsub_exp = d.find("unsubscriptions");
+        if (unsub_exp.is_array()) {
+            const auto& ea = unsub_exp.as_array();
+            const auto got = broker.unsubscriptions();
+            if (got.size() != ea.size())
+                FAILF("[unsubscriptions] expected %zu, got %zu", ea.size(), got.size());
+            for (size_t i = 0; i < ea.size() && i < got.size(); ++i) {
+                const std::string want = ea[i].as_string();
+                if (!want.empty() && got[i] != want)
+                    FAILF("[unsubscriptions] step %zu expected '%s', got '%s'",
+                          i, want.c_str(), got[i].c_str());
+            }
+        }
+    }
+    std::fprintf(stderr, "cloud MQTT session wire OK (CONNECT, subscriptions, publishes, unsubscribes)\n");
+}
+
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);   // socket writes to a closed mock peer must not kill us
@@ -1046,6 +1298,8 @@ int main(int argc, char** argv) {
         drive_ctrl_storage_list(fx, dir);
     } else if (fx.flow == "ssdp_discovery") {
         drive_ssdp(fx);
+    } else if (fx.flow == "cloud_mqtt_session") {
+        drive_cloud_mqtt_session(fx, dir);
     } else {
         std::fprintf(stderr, "  SKIP: no driver for flow '%s' yet\n", fx.flow.c_str());
         return 77;   // ctest SKIP_RETURN_CODE

@@ -1,0 +1,197 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "linux",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "h2s",
+    "flow": "cloud_mqtt_session",
+    "source": "BambuStudio",
+    "driver_source": "abi-captured"
+  },
+  "identity_block": {
+    "order": []
+  },
+  "driver": {
+    "user_id": "1234567890",
+    "dev_id": "093000000000000",
+    "pushall_payload": "{\"pushing\":{\"sequence_id\":\"0\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}",
+    "connect": {
+      "client_id_prefix": "slicer:1234567890:",
+      "client_id_len": 22,
+      "username": "u_1234567890",
+      "proto_level": 4,
+      "keepalive": 60,
+      "clean_session": true,
+      "will": false
+    },
+    "subscriptions": [
+      {
+        "topic": "user/u_1234567890/request",
+        "qos": 0
+      },
+      {
+        "topic": "device/093000000000000/report",
+        "qos": 0
+      }
+    ],
+    "publishes": [
+      {
+        "topic": "device/093000000000000/request",
+        "qos": 0,
+        "payload_json": {
+          "pushing": {
+            "sequence_id": "0",
+            "command": "pushall",
+            "version": 1,
+            "push_target": 1
+          }
+        }
+      },
+      {
+        "topic": "device/093000000000000/request",
+        "qos": 1,
+        "payload_json": {
+          "security": {
+            "command": "app_cert_list",
+            "type": "app",
+            "sequence_id": "20000"
+          }
+        }
+      },
+      {
+        "topic": "device/093000000000000/request",
+        "qos": 1,
+        "payload_json": {
+          "security": {
+            "command": "app_cert_install",
+            "c_type": "studio",
+            "c_capability": 1,
+            "sequence_id": "20001"
+          }
+        }
+      }
+    ],
+    "unsubscriptions": [
+      "device/093000000000000/report",
+      "user/u_1234567890/request"
+    ]
+  },
+  "steps": [
+    {
+      "seq": 1,
+      "id": "connect",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "connect",
+        "client_id_prefix": "slicer:{{user_id}}:",
+        "client_id_len": 22,
+        "username": "u_{{user_id}}",
+        "proto_level": 4,
+        "keepalive": 60,
+        "clean_session": true,
+        "will": false
+      }
+    },
+    {
+      "seq": 2,
+      "id": "subscribe_user",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "subscribe",
+        "topic": "user/u_{{user_id}}/request",
+        "qos": 0
+      }
+    },
+    {
+      "seq": 3,
+      "id": "subscribe_device",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "subscribe",
+        "topic": "device/{{device_id}}/report",
+        "qos": 0
+      }
+    },
+    {
+      "seq": 4,
+      "id": "pushall",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "publish",
+        "topic": "device/{{device_id}}/request",
+        "qos": 0,
+        "payload_json": {
+          "pushing": {
+            "sequence_id": "0",
+            "command": "pushall",
+            "version": 1,
+            "push_target": 1
+          }
+        }
+      }
+    },
+    {
+      "seq": 5,
+      "id": "app_cert_list",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "publish",
+        "topic": "device/{{device_id}}/request",
+        "qos": 1,
+        "payload_json": {
+          "security": {
+            "command": "app_cert_list",
+            "type": "app",
+            "sequence_id": "20000"
+          }
+        }
+      }
+    },
+    {
+      "seq": 6,
+      "id": "app_cert_install",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "publish",
+        "topic": "device/{{device_id}}/request",
+        "qos": 1,
+        "payload_json": {
+          "security": {
+            "command": "app_cert_install",
+            "c_type": "studio",
+            "c_capability": 1,
+            "sequence_id": "20001"
+          }
+        }
+      }
+    },
+    {
+      "seq": 7,
+      "id": "unsubscribe_device",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "unsubscribe",
+        "topic": "device/{{device_id}}/report"
+      }
+    },
+    {
+      "seq": 8,
+      "id": "unsubscribe_user",
+      "protocol": "mqtt",
+      "channel_only": "cloud",
+      "request": {
+        "action": "unsubscribe",
+        "topic": "user/u_{{user_id}}/request"
+      }
+    }
+  ]
+}
