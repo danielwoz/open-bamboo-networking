@@ -1875,8 +1875,31 @@ int Agent::send_message_to_printer(const std::string& dev_id,
     // security/pushing/info frames (would_sign() is false for them), so the
     // install path itself is never gated. See research/08.04-lan.md §8.4.7.
     const bool sign = obn::signing::would_sign(json_str);
-    if (sign)
+    if (sign && obn::config::current().stock_parity) {
+        // The stock plugin refuses privileged print publishes client-side
+        // with BAMBU_NETWORK_ERR_SEND_MSG_FAILED (-4) while it has no
+        // installed app certificate (unless Developer Mode allows cleartext).
+        // Refuse signed publishes until a printer install acknowledgement is
+        // latched, whenever app-cert material is available to provision one.
+        // Configurations without app cert material cannot install a cert, so
+        // they keep the previous pass-through behaviour.
+        bool have_cert = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            have_cert = app_cert_install_sent_.count(dev_id) != 0;
+        }
+        const bool have_app_cert_material = obn::signing::slicer_app_cert_usable();
+        if (!have_cert &&
+            developer_mode_state(dev_id) != obn::signing::DevMode::On &&
+            have_app_cert_material) {
+            OBN_WARN("send_message_to_printer dev=%s: signed publish refused, "
+                     "app cert not installed (rc=-4)",
+                     dev_id.c_str());
+            return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
+        }
+    } else if (sign) {
         wait_for_app_cert(dev_id, std::chrono::seconds(8));
+    }
 
     std::shared_ptr<LanSession> session;
     {

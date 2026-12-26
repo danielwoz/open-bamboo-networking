@@ -157,6 +157,17 @@ int main()
     }));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+    // A signed print publish is refused client-side while the install has
+    // not been acknowledged, and does not reach the broker.
+    {
+        const std::size_t before = broker.pubs().size();
+        CHECK(a.send_message_to_printer(
+                  dev, R"({"print":{"command":"project_file","sequence_id":"20003"}})")
+              == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(broker.pubs().size() == before);
+    }
+
     // A non-security LAN report triggers app_cert_list.
     a.notify_local_message(dev,
         R"({"print":{"command":"push_status","msg":0,"sequence_id":"1"}})");
@@ -229,6 +240,15 @@ int main()
         for (const auto& j : seen)
             CHECK(j.find("\"security\"") == std::string::npos);
     }
+    // After the install acknowledgement, the signed publish is allowed.
+    CHECK(a.send_message_to_printer(
+              dev, R"({"print":{"command":"project_file","sequence_id":"20003"}})")
+          == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_for([&] {
+        for (const auto& p : broker.pubs())
+            if (p.payload.find("\"print\":") != std::string::npos) return true;
+        return false;
+    }));
 
     a.disconnect_printer();
     obn::LanSession::test_set_port_override(0);
