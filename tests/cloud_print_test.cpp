@@ -564,6 +564,40 @@ static void test_project_file_cfg_bitmask()
     #endif
 }
 
+static void test_project_file_local_print_cfg_base()
+{
+    // Stock 02.09.02.50 local_print: base 10 over the :6000/emmc tunnel,
+    // base 20 over FTPS; ext_change_assist (+1) and
+    // task_timelapse_use_internal (+4) add on top, so base 20 with internal
+    // timelapse becomes 24 (as observed on FTPS local_print).
+    BBL::PrintParams p = default_params();
+    obn::print_job::ProjectFileOpts opts;
+    opts.file_path = "slot.3mf";
+    opts.url       = "ftp://slot.3mf";
+
+    opts.cfg_base = 10;
+    CHECK(field(obn::print_job::build_project_file_json(p, opts),
+                "print.cfg") == "10");
+    p.task_ext_change_assist = true;
+    CHECK(field(obn::print_job::build_project_file_json(p, opts),
+                "print.cfg") == "11");
+    p.task_ext_change_assist = false;
+#if ABI_VERSION >= 0x020503
+    p.task_timelapse_use_internal = true;
+    CHECK(field(obn::print_job::build_project_file_json(p, opts),
+                "print.cfg") == "14");
+#endif
+
+    opts.cfg_base = 20;
+#if ABI_VERSION >= 0x020503
+    CHECK(field(obn::print_job::build_project_file_json(p, opts),
+                "print.cfg") == "24");
+    p.task_ext_change_assist = true;
+    CHECK(field(obn::print_job::build_project_file_json(p, opts),
+                "print.cfg") == "25");
+#endif
+}
+
 static int seq_id_as_int(const std::string& json)
 {
     const std::string s = field(json, "print.sequence_id");
@@ -881,6 +915,7 @@ int main()
     test_lan_project_file_is_plaintext();
     test_cloud_project_file_builder_also_plaintext();
     test_project_file_cfg_bitmask();
+    test_project_file_local_print_cfg_base();
     test_project_file_sequence_id_in_studio_range();
     test_project_file_ams_mapping_empty_is_array_even_with_use_ams();
     test_project_file_omits_url_when_empty_and_md5_is_literal();
