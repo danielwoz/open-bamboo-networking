@@ -134,7 +134,9 @@ ICameraSource::StreamInfo TutkCameraSource::info() const
     StreamInfo si;
     si.width  = width_;
     si.height = height_;
-    si.fps    = 30;
+    // Stock reports 1 fps for the A1 MJPEG stream (both TUTK and LAN);
+    // H.264 printers report 30.
+    si.fps    = (codec_ == Codec::MotionJpeg) ? 1 : 30;
     si.codec  = codec_;
     return si;
 }
