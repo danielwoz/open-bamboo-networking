@@ -307,6 +307,17 @@ void test_set_ftp_port_override(int port)
 {
     g_test_ftp_port.store(port);
 }
+
+bool test_path_under(const std::string& path, const char* prefix)
+{
+    return path_under(path, prefix);
+}
+
+std::string test_adjust_storage_path(obn::ftps::Client& cli,
+                                     const std::string& remote_path)
+{
+    return adjust_storage_path(cli, remote_path);
+}
 #else
 #  define tested_ftp_port(port) (port)
 #endif
