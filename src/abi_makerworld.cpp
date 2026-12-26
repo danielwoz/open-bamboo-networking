@@ -8,6 +8,7 @@
 
 #include "obn/abi_export.hpp"
 #include "obn/agent.hpp"
+#include "obn/bind_cloud.hpp"
 #include "obn/bambu_networking.hpp"
 #include "obn/cloud_auth.hpp"
 #include "obn/http_client.hpp"
@@ -229,8 +230,20 @@ OBN_ABI int bambu_network_get_model_mall_detail_url(void* agent,
                                                     std::string  id)
 {
     if (!url) return BAMBU_NETWORK_SUCCESS;
+    auto* a = as_agent(agent);
     std::string region = "US";
-    if (auto* a = as_agent(agent)) region = a->cloud_region();
+    if (a) region = a->cloud_region();
+
+    std::string ticket;
+    if (a && obn::cloud_bind::request_web_sso_ticket(a, &ticket) ==
+                 BAMBU_NETWORK_SUCCESS && !ticket.empty()) {
+        const std::string to = (region == "CN" || region == "cn")
+            ? "/zh-cn/models/" + id
+            : "/en/models/" + id;
+        *url = "/api/sign-in/ticket?to=" + obn::http::url_encode(to)
+             + "&ticket=" + obn::http::url_encode(ticket);
+        return BAMBU_NETWORK_SUCCESS;
+    }
     *url = makerworld_host(region) + "models/" + id;
     return BAMBU_NETWORK_SUCCESS;
 }
