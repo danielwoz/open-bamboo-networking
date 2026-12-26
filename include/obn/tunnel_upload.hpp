@@ -34,7 +34,7 @@ struct UploadRequest {
 
 struct UploadCallbacks {
     std::function<bool()>     cancelled;  // true => abort
-    std::function<void(int)>  progress;   // 0..100, optional
+    std::function<void(double)> progress; // 0..100 double percent, optional
 };
 
 struct UploadOutcome {

@@ -1209,6 +1209,25 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     )
     add_test(NAME abi_user COMMAND abi_user_test)
 
+    # ft_* File Transfer ABI tests: URL parsing, job lifecycle, stub and
+    # unreachable-LAN error paths.
+    add_executable(abi_ft_test tests/abi_ft_test.cpp src/abi_ft.cpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(abi_ft_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(abi_ft_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(abi_ft_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+    )
+    add_test(NAME abi_ft COMMAND abi_ft_test)
+
     # In-process tests for obn::Agent itself: SSDP bind-detect lookup,
     # firmware JSON rendering, synthetic subtask ids, selected-printer memory
     # from issue #78 and cloud callback registration. No printer is contacted,
