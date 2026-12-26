@@ -1151,6 +1151,25 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     # from issue #78 and cloud callback registration. No printer is contacted,
     # but the SSDP listener (UDP 2021) and the loopback cover_server are
     # started and stopped.
+    # Cloud MQTT session tests against an in-process TLS broker mock.
+    add_executable(cloud_session_test tests/cloud_session_test.cpp
+        tests/lan_mocks.hpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(cloud_session_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(cloud_session_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(cloud_session_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+    )
+    add_test(NAME cloud_session COMMAND cloud_session_test)
+
     add_executable(agent_test tests/agent_test.cpp
         ${OBN_TEST_CORE_SOURCES})
     target_include_directories(agent_test PRIVATE include ${OBN_GENERATED_DIR})
