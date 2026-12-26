@@ -390,8 +390,8 @@ Statuses below reflect stock-parity behaviour: LAN `ft_*` over **native TLS :600
 | `ft_tunnel_retain` | ✅ | Refcount. |
 | `ft_tunnel_release` | ✅ | Refcount. |
 | `ft_tunnel_set_status_cb` | ✅ | Stored on the tunnel. |
-| `ft_tunnel_start_connect` | ✨ | LAN: TLS :6000 handshake; fires callback synchronously. |
-| `ft_tunnel_sync_connect` | ✨ | LAN: same as start_connect. |
+| `ft_tunnel_start_connect` | ✨ | LAN: TLS :6000 handshake bounded by a 6 s overall deadline; fires callback synchronously; timeout → `FT_ETIMEOUT`, other failure → `FT_EIO`; status pairs `2/2` → `3/3`, or `1/1` with err 1 and `Create Tunnel Failed: 2`. |
+| `ft_tunnel_sync_connect` | ✨ | LAN: blocking connect with the same 6 s deadline, status pairs and error mapping (`FT_ETIMEOUT` on deadline expiry, `FT_EIO` otherwise). |
 | `ft_tunnel_shutdown` | ✅ | Closes TLS :6000 session. |
 | `ft_job_create` | ✅ | Parses `cmd_type` / upload fields / download `path` / `is_mem_file` / `target_path` from params JSON. |
 | `ft_tunnel_start_job` | ✨ | `cmd_type=7` ability; `cmd_type=5` upload; `cmd_type=4` mem download (Printer Preview). |
@@ -405,6 +405,8 @@ Stock `libbambu_networking.so` serves LAN `ft_*` over **TLS :6000** with the sam
 - `cmd_type=7` → wire `REQUEST_MEDIA_ABILITY` (`0x0007`); firmware reply mapped to a JSON array for Studio (may include `"emmc"` on P2S).
 - `cmd_type=5` → wire chunked `FILE_UPLOAD` (`0x0005`) — see §8.14.2 below and [research/06.04-port-6000.md](research/06.04-port-6000.md) for the wire format; ABI mapping in [research/08.14-file-transfer.md](research/08.14-file-transfer.md).
 - `cmd_type=4` → wire `FILE_DOWNLOAD` (`0x0004`) for **Printer Preview** (`mem:/26` JPEG) — see §8.14.4 below and [research/06.04-port-6000.md](research/06.04-port-6000.md).
+
+**Connect deadline.** TCP, TLS and the login/setup handshake share one 6,000 ms deadline ([`Connection::connect`](src/tunnel_upload.cpp)), or the caller's shorter `ConnectParams::handshake_deadline_ms` (5 s for covers): `dial_tls` runs the TLS handshake on a non-blocking socket and polls to that deadline, and `handshake_step` polls the non-blocking tunnel socket against the same deadline. A peer that accepts TCP/TLS and stalls, or a printer that accepts the socket and never answers login, therefore fails at ~6 s instead of waiting for the peer to close. LAN connect deadlines map to `FT_ETIMEOUT` (-4) in `sync_connect`, `start_connect` and the job connect paths; refusal, EOF and TLS errors map to `FT_EIO` (-3). Unit coverage: [tests/abi_ft_test.cpp](tests/abi_ft_test.cpp) (`connect_timeout_mapping`, `connect_error_mapping`, `job_connect_timeout_and_error_mapping`, `connect_success_and_ability_mock`).
 
 **Scope:** TUTK/cloud `ft_*` URLs remain `FT_EIO`. Stock runs these jobs over the TUTK AV session as IOCtrl `0x3001` with up to ~31.8 KB per IOCtrl ([research §8.14](research/08.14-file-transfer.md#tutk-tunnels)); our TUTK session sends each IOCtrl as one packet (`TutkSession::kMaxCtrlLen` = 1200), so this is not wired up. Legacy printers without `:6000` rely on Studio's `SendJob` → `start_send_gcode_to_sdcard` (FTPS).
 

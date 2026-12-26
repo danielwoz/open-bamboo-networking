@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -59,6 +61,93 @@ int read_some(SSL* ssl, std::uint8_t* buf, std::size_t cap)
 int ssl_write_all(SSL* ssl, const void* buf, std::size_t len)
 {
     if (obn::tls::ssl_write_all(ssl, buf, len) != 0) return -1;
+    return 0;
+}
+
+using SteadyPoint = std::chrono::steady_clock::time_point;
+
+// Wait until `fd` reports `want` or `deadline` passes. Returns 1 ready,
+// 0 timeout, -1 error. Slices the wait so a signal/shutdown is noticed
+// promptly while the deadline stays absolute.
+int poll_fd_until(obn::os::socket_t fd, short want, SteadyPoint deadline)
+{
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        long rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - now).count();
+        if (rem > 1000) rem = 1000;
+        if (rem < 1) rem = 1;
+        short revents = 0;
+        const int pr = obn::os::poll_one(fd, want, static_cast<int>(rem), &revents);
+        if (pr > 0) return 1;
+        if (pr < 0) {
+#if defined(_WIN32)
+            if (WSAGetLastError() == WSAEINTR) continue;
+#else
+            if (errno == EINTR) continue;
+#endif
+            return -1;
+        }
+        // pr == 0: loop re-checks the deadline.
+    }
+}
+
+// Deadline-bounded read/write for the handshake. The socket must be in
+// non-blocking mode (Connection::connect sets it before handshake_step;
+// the unbounded polling path used by libBambuSource stays blocking and
+// keeps using read_some()/ssl_write_all()). Returns >0 bytes read,
+// 0 EOF, -1 error, -2 deadline expired.
+int ssl_read_some_until(SSL* ssl, std::uint8_t* buf, std::size_t cap,
+                        SteadyPoint deadline)
+{
+    if (!ssl || !buf || !cap) return -1;
+    const int fd_int = SSL_get_fd(ssl);
+    if (fd_int < 0) return -1;
+    const obn::os::socket_t fd = static_cast<obn::os::socket_t>(fd_int);
+    for (;;) {
+        if (std::chrono::steady_clock::now() >= deadline) return -2;
+        const int n = SSL_read(ssl, buf, static_cast<int>(cap));
+        if (n > 0) return n;
+        if (n == 0) return 0;
+        const int err = SSL_get_error(ssl, n);
+        short want = 0;
+        if (err == SSL_ERROR_WANT_READ) want = obn::net::poll_event::in;
+        else if (err == SSL_ERROR_WANT_WRITE) want = obn::net::poll_event::out;
+        else return -1;
+        const int pr = poll_fd_until(fd, want, deadline);
+        if (pr == 0) return -2;
+        if (pr < 0) return -1;
+    }
+}
+
+// Returns 0 written, -1 error, -2 deadline expired.
+int ssl_write_all_until(SSL* ssl, const void* buf, std::size_t len,
+                        SteadyPoint deadline)
+{
+    if (!ssl) return -1;
+    const int fd_int = SSL_get_fd(ssl);
+    if (fd_int < 0) return -1;
+    const obn::os::socket_t fd = static_cast<obn::os::socket_t>(fd_int);
+    const auto* p = static_cast<const std::uint8_t*>(buf);
+    std::size_t sent = 0;
+    while (sent < len) {
+        if (std::chrono::steady_clock::now() >= deadline) return -2;
+        const int n = SSL_write(ssl, p + sent,
+                                static_cast<int>(len - sent));
+        if (n > 0) {
+            sent += static_cast<std::size_t>(n);
+            continue;
+        }
+        const int err = SSL_get_error(ssl, n);
+        short want = 0;
+        if (err == SSL_ERROR_WANT_READ) want = obn::net::poll_event::in;
+        else if (err == SSL_ERROR_WANT_WRITE) want = obn::net::poll_event::out;
+        else return -1;
+        const int pr = poll_fd_until(fd, want, deadline);
+        if (pr == 0) return -2;
+        if (pr < 0) return -1;
+    }
     return 0;
 }
 
@@ -593,7 +682,8 @@ std::vector<std::string> take_pending_wire_json(std::vector<std::uint8_t>* recv_
 Session::Session(std::uint32_t seq_seed) : seq_(seq_seed) {}
 
 int Session::send_frame(SSL* ssl, std::uint32_t magic, const std::uint8_t* payload,
-                        std::size_t payload_len, std::mutex* io_mu)
+                        std::size_t payload_len, std::mutex* io_mu,
+                        const std::chrono::steady_clock::time_point* deadline)
 {
     if (!ssl) return -1;
     trace_tx(magic, seq_, payload, payload_len);
@@ -601,6 +691,17 @@ int Session::send_frame(SSL* ssl, std::uint32_t magic, const std::uint8_t* paylo
                                         magic, seq_++);
     std::unique_lock<std::mutex> lk;
     if (io_mu) lk = std::unique_lock<std::mutex>(*io_mu);
+    if (deadline) {
+        const int sr = ssl_write_all_until(ssl, hdr.data(), hdr.size(), *deadline);
+        if (sr == -2) return -2;
+        if (sr != 0) return -1;
+        if (payload_len) {
+            const int sp = ssl_write_all_until(ssl, payload, payload_len, *deadline);
+            if (sp == -2) return -2;
+            if (sp != 0) return -1;
+        }
+        return 0;
+    }
     if (ssl_write_all(ssl, hdr.data(), hdr.size()) != 0) return -1;
     if (payload_len &&
         ssl_write_all(ssl, payload, payload_len) != 0) {
@@ -609,18 +710,28 @@ int Session::send_frame(SSL* ssl, std::uint32_t magic, const std::uint8_t* paylo
     return 0;
 }
 
-int Session::try_read_frames(SSL* ssl, std::mutex* io_mu)
+int Session::try_read_frames(SSL* ssl, std::mutex* io_mu,
+                             const std::chrono::steady_clock::time_point* deadline)
 {
     std::uint8_t chunk[65536];
     int n = 0;
     {
         std::unique_lock<std::mutex> lk;
         if (io_mu) lk = std::unique_lock<std::mutex>(*io_mu);
-        n = read_some(ssl, chunk, sizeof(chunk));
+        if (deadline) {
+            if (std::chrono::steady_clock::now() >= *deadline) return -2;
+            n = ssl_read_some_until(ssl, chunk, sizeof(chunk), *deadline);
+        } else {
+            n = read_some(ssl, chunk, sizeof(chunk));
+        }
     }
-    if (n == -2) return 1; // WANT_READ/WRITE — poll again
-    if (n < 0) return -1;
-    if (n == 0) return -1; // peer closed
+    if (deadline) {
+        if (n == -2) return -2;
+        if (n <= 0) return -1; // EOF or error
+    } else {
+        if (n == -2) return 1; // WANT_READ/WRITE — poll again
+        if (n <= 0) return -1; // EOF or error
+    }
     {
         std::lock_guard<std::mutex> lk(recv_buf_mu_);
         recv_buf_.insert(recv_buf_.end(), chunk, chunk + n);
@@ -684,11 +795,22 @@ bool Session::have_login_ack() const
     return recv_buf_.size() >= 16 + hdr.payload_len;
 }
 
-int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu)
+int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu,
+                            std::chrono::steady_clock::time_point deadline)
 {
     if (!ssl) return -1;
     if (phase_ == HandshakePhase::Ready) return 0;
     if (phase_ == HandshakePhase::Failed) return -1;
+
+    const bool bounded = deadline != std::chrono::steady_clock::time_point::max();
+    const std::chrono::steady_clock::time_point* dl = bounded ? &deadline : nullptr;
+    auto deadline_expired = [&]() {
+        return bounded && std::chrono::steady_clock::now() >= deadline;
+    };
+    if (deadline_expired()) {
+        phase_ = HandshakePhase::Failed;
+        return -2;
+    }
 
     std::string client_id = cfg.client_id;
     if (client_id.empty()) {
@@ -699,9 +821,14 @@ int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu)
 
     if (phase_ == HandshakePhase::NotStarted) {
         const std::string login = build_login_payload(cfg.username, cfg.access_code);
-        if (send_frame(ssl, kMagicLoginClient,
-                       reinterpret_cast<const std::uint8_t*>(login.data()),
-                       login.size(), io_mu) != 0) {
+        const int sr = send_frame(ssl, kMagicLoginClient,
+                                  reinterpret_cast<const std::uint8_t*>(login.data()),
+                                  login.size(), io_mu, dl);
+        if (sr == -2) {
+            phase_ = HandshakePhase::Failed;
+            return -2;
+        }
+        if (sr != 0) {
             phase_ = HandshakePhase::Failed;
             return -1;
         }
@@ -710,7 +837,11 @@ int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu)
     }
 
     if (phase_ == HandshakePhase::LoginSent) {
-        const int rr = try_read_frames(ssl, io_mu);
+        const int rr = try_read_frames(ssl, io_mu, dl);
+        if (rr == -2) {
+            phase_ = HandshakePhase::Failed;
+            return -2;
+        }
         if (rr < 0) {
             phase_ = HandshakePhase::Failed;
             return -1;
@@ -738,9 +869,14 @@ int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu)
                             recv_buf_.begin() + static_cast<std::ptrdiff_t>(consumed));
         }
         const std::string setup = build_setup_json(client_id, cfg.client_ver);
-        if (send_frame(ssl, kMagicCtrlClient,
-                       reinterpret_cast<const std::uint8_t*>(setup.data()),
-                       setup.size(), io_mu) != 0) {
+        const int sr = send_frame(ssl, kMagicCtrlClient,
+                                  reinterpret_cast<const std::uint8_t*>(setup.data()),
+                                  setup.size(), io_mu, dl);
+        if (sr == -2) {
+            phase_ = HandshakePhase::Failed;
+            return -2;
+        }
+        if (sr != 0) {
             phase_ = HandshakePhase::Failed;
             return -1;
         }
@@ -750,6 +886,10 @@ int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu)
 
     if (phase_ == HandshakePhase::SetupSent) {
         for (int attempt = 0; attempt < 32; ++attempt) {
+            if (deadline_expired()) {
+                phase_ = HandshakePhase::Failed;
+                return -2;
+            }
             std::vector<std::vector<std::uint8_t>> bodies;
             const std::size_t consumed =
                 consume_frames(recv_buf_.data(), recv_buf_.size(), &bodies);
@@ -772,12 +912,20 @@ int Session::handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu)
                 }
                 hs_note_ = "setup reply: " + obn::log::hexdump(body.data(), body.size(), 200);
             }
-            const int rr = try_read_frames(ssl, io_mu);
+            const int rr = try_read_frames(ssl, io_mu, dl);
+            if (rr == -2) {
+                phase_ = HandshakePhase::Failed;
+                return -2;
+            }
             if (rr < 0) {
                 phase_ = HandshakePhase::Failed;
                 return -1;
             }
             if (rr > 0) break;
+        }
+        if (deadline_expired()) {
+            phase_ = HandshakePhase::Failed;
+            return -2;
         }
         return 1;
     }

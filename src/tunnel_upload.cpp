@@ -7,6 +7,7 @@
 #include "obn/log.hpp"
 #include "obn/model_metadata.hpp"
 #include "obn/net_compat.hpp"
+#include "obn/os_compat.hpp"
 #include "obn/tls_dial.hpp"
 #include "obn/tunnel_local.hpp"
 
@@ -1141,50 +1142,79 @@ int Connection::connect(const ConnectParams& p, std::string* err_out)
 
     OBN_INFO("tunnel_upload: dialing tls://%s:%d", p.dev_ip.c_str(), p.port);
 
-    const char* serial = tls_serial_for(p);
-    const auto  t0     = std::chrono::steady_clock::now();
-    const bool  capped = p.handshake_deadline_ms > 0;
-    // Time left of the deadline, at most `step_ms`; 0 once it has passed.
-    const auto budget = [&](int step_ms) {
-        if (!capped) return step_ms;
-        const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now() - t0).count();
-        const long long left = p.handshake_deadline_ms - used;
-        return left <= 0 ? 0 : static_cast<int>(std::min<long long>(left, step_ms));
+    const int budget_ms = p.handshake_deadline_ms > 0
+                              ? std::min(p.handshake_deadline_ms, kConnectTimeoutMs)
+                              : kConnectTimeoutMs;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(budget_ms);
+    auto remaining_ms = [&deadline]() -> int {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - now).count();
+        return ms > 0 ? static_cast<int>(ms) : 0;
     };
-    if (obn::tls::dial_tls(p.dev_ip, p.port, /*timeout_ms=*/budget(5000),
-                           &impl_->fd, &impl_->ssl, serial) != 0) {
+
+    const char* serial = tls_serial_for(p);
+    bool dial_timeout = false;
+    if (obn::tls::dial_tls(p.dev_ip, p.port, budget_ms,
+                           &impl_->fd, &impl_->ssl, serial,
+                           &dial_timeout) != 0) {
         const char* err = obn::tls::last_error();
-        const std::string msg = err && *err ? err : "TLS dial failed";
+        const std::string msg = err && *err
+            ? err
+            : (dial_timeout ? "TLS dial timed out" : "TLS dial failed");
         if (err_out) *err_out = msg;
-        return -1;
+        return dial_timeout ? kConnectTimeout : kConnectError;
     }
 
     impl_->session = std::make_unique<obn::tunnel_local::Session>(
         static_cast<std::uint32_t>(std::rand()));
 
+    if (obn::os::set_nonblocking(impl_->fd) != 0) {
+        if (err_out) *err_out = "BambuTunnelLocal handshake: non-blocking socket failed";
+        disconnect();
+        return kConnectError;
+    }
+
     const auto cfg = session_cfg(p);
+    bool handshake_timeout = false;
     for (int attempt = 0; attempt < 64; ++attempt) {
-        const int step_ms = budget(3000);
-        if (step_ms <= 0) break;
-        obn::tls::set_socket_io_timeout(impl_->fd, step_ms);
-        const int hs = impl_->session->handshake_step(impl_->ssl, cfg, &impl_->io_mu);
+        if (remaining_ms() <= 0) {
+            handshake_timeout = true;
+            break;
+        }
+        const int hs = impl_->session->handshake_step(
+            impl_->ssl, cfg, &impl_->io_mu, deadline);
         if (hs == 0) {
+            if (obn::os::set_blocking(impl_->fd) != 0) {
+                obn::tls::clear_socket_io_timeout(impl_->fd);
+                disconnect();
+                if (err_out) {
+                    *err_out = "BambuTunnelLocal handshake: restore blocking failed";
+                }
+                return kConnectError;
+            }
             obn::tls::clear_socket_io_timeout(impl_->fd);
             OBN_INFO("tunnel_upload: ready (pid=%s ver=%s)",
                      cfg.client_id.c_str(), cfg.client_ver.c_str());
-            return 0;
+            return kConnectOk;
+        }
+        if (hs == -2) {
+            handshake_timeout = true;
+            break;
         }
         if (hs < 0) break;
     }
+    if (remaining_ms() <= 0) handshake_timeout = true;
     obn::tls::clear_socket_io_timeout(impl_->fd);
     disconnect();
-    const std::string msg = capped && budget(1) == 0
+    const std::string msg = handshake_timeout
         ? "BambuTunnelLocal handshake timed out after " +
-              std::to_string(p.handshake_deadline_ms) + " ms"
+              std::to_string(budget_ms) + " ms"
         : "BambuTunnelLocal handshake failed";
     if (err_out) *err_out = msg;
-    return -1;
+    return handshake_timeout ? kConnectTimeout : kConnectError;
 }
 
 void Connection::disconnect()
