@@ -285,7 +285,7 @@ OBN_ABI int bambu_network_get_oss_config(void* agent,
     const std::string api = obn::cloud::api_host(a->cloud_region());
     std::map<std::string, std::string> hdrs;
     hdrs["Authorization"] = "Bearer " + session.access_token;
-    hdrs["Accept"]        = "application/json";
+    hdrs["accept"]        = "application/json";
 
     for (const char* path : {"/v1/user-service/my/ossconfig?useType=1",
                              "/v1/user-service/my/s3config?useType=1"}) {

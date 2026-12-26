@@ -5,7 +5,9 @@
 #include "obn/json_lite.hpp"
 #include "obn/log.hpp"
 
+#include <cstdio>
 #include <map>
+#include <random>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -130,6 +132,20 @@ const char* executable_info()
     return R"({"verify_result":"0"})";
 }
 
+std::string http_client_id(const std::string& user_id)
+{
+    if (user_id.empty()) return {};
+    static const std::string suffix = []() -> std::string {
+        std::random_device rd;
+        const unsigned v = (static_cast<unsigned>(rd()) ^
+                            (static_cast<unsigned>(rd()) << 8)) & 0xffffu;
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%04x", v);
+        return std::string(buf, 4);
+    }();
+    return "slicer:" + user_id + ":" + suffix;
+}
+
 std::map<std::string, std::string> bbl_headers(const std::string& access_token,
                                                const std::string& user_id)
 {
@@ -143,7 +159,7 @@ std::map<std::string, std::string> bbl_headers(const std::string& access_token,
     std::map<std::string, std::string> h;
     h["Authorization"]        = "Bearer " + access_token;
     h["Content-Type"]         = "application/json";
-    h["Accept"]               = "application/json";
+    h["accept"]               = "application/json";
     h["X-BBL-Client-Name"]    = cfg.client_name.empty() ? std::string{"OpenBambooNetworking"}
                                                         : cfg.client_name;
     h["X-BBL-Client-Type"]    = "slicer";
@@ -153,8 +169,10 @@ std::map<std::string, std::string> bbl_headers(const std::string& access_token,
         h["X-BBL-OS-Version"] = version;
     h["X-BBL-Language"]       = "en-US";
     h["X-BBL-Executable-info"]= executable_info();
-    if (!user_id.empty())
-        h["X-BBL-Client-ID"] = "slicer:" + user_id + ":obn0";
+    if (!user_id.empty()) {
+        h["X-BBL-Client-ID"] = http_client_id(user_id);
+        h["user-id"]         = user_id;
+    }
     return h;
 }
 

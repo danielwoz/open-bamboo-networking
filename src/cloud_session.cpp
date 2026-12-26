@@ -1,6 +1,7 @@
 #include "obn/cloud_session.hpp"
 
 #include "obn/bambu_networking.hpp"
+#include "obn/cloud_auth.hpp"
 #include "obn/config.hpp"
 #include "obn/lan_tls.hpp"
 #include "obn/log.hpp"
@@ -21,10 +22,17 @@ namespace {
 
 std::string make_client_id(const std::string& user_id)
 {
-    // Bambu's real plugin uses a client id shaped roughly like
-    //   "u_<USER_ID>_<hex>". We mirror the prefix so the broker-side
-    // logs show which user the connection belongs to; the broker does
-    // NOT enforce the format, so any unique string works.
+    // Stock parity: the stock plugin's cloud MQTT CONNECT uses the same
+    // slicer:<uid>:<4-char> client id format as the device-scoped REST
+    // X-BBL-Client-ID header. The default mode keeps the u_<uid>_<hex>
+    // form so upstream behavior is unchanged.
+    if (obn::config::current().stock_parity && !user_id.empty()) {
+        std::string stock_id = obn::cloud::http_client_id(user_id);
+        if (!stock_id.empty()) return stock_id;
+    }
+    // Default-mode client id keeps the "u_<USER_ID>_<hex>" shape so
+    // broker-side logs show which user the connection belongs to; the broker
+    // does NOT enforce the format, so any unique string works.
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::ostringstream os;
     os << "u_" << user_id << "_" << std::hex << rng();
