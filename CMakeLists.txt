@@ -1115,6 +1115,7 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     # Pure-function tests for cloud_print.cpp (ams_mapping2_for_cloud,
     # build_task_body). OBN_TESTING promotes the anonymous-namespace
     # helpers to obn::cloud_print::test_* wrappers.
+    find_package(Threads REQUIRED)
     add_executable(cloud_print_test tests/cloud_print_test.cpp
         ${OBN_TEST_CORE_SOURCES})
     target_include_directories(cloud_print_test PRIVATE include ${OBN_GENERATED_DIR})
@@ -1152,6 +1153,9 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         OpenSSL::Crypto
         ZLIB::ZLIB
     )
+    if(NOT WIN32)
+        target_link_libraries(agent_test PRIVATE Threads::Threads)
+    endif()
     add_test(NAME agent COMMAND agent_test)
 
     add_executable(hms_filter_test tests/hms_filter_test.cpp
