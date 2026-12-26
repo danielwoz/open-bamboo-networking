@@ -1168,6 +1168,28 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     )
     add_test(NAME lan_provisioning COMMAND lan_provisioning_test)
 
+    # Direct obn::mqtt::Client tests against loopback plaintext/TLS broker
+    # mocks: TLS setup/verify rejection, credentials, retry/watch logging,
+    # SUBACK mapping, server-pushed PUBLISH and destructor cleanup.
+    add_executable(mqtt_client_test tests/mqtt_client_test.cpp
+        tests/lan_mocks.hpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(mqtt_client_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(mqtt_client_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(mqtt_client_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+        Threads::Threads
+    )
+    add_test(NAME mqtt_client COMMAND mqtt_client_test)
+
     # LAN/hybrid print pipeline tests for print_job.cpp: FTPS and :6000
     # tunnel uploads plus project_file MQTT publishes against loopback mocks,
     # storage-path probing, MD5/upload-info helpers and cancellation points.

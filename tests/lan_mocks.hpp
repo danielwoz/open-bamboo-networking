@@ -991,8 +991,8 @@ inline bool decode_remaining(const std::string& buf, std::size_t start,
 // packets and can push a server-originated PUBLISH to the client.
 class TlsBrokerMock {
 public:
-    struct Pub { std::string topic; std::string payload; int qos = 0; };
-    struct Out { std::string topic; std::string payload; };
+    struct Pub { std::string topic; std::string payload; int qos = 0; bool retain = false; };
+    struct Out { std::string topic; std::string payload; int qos = 0; bool retain = false; };
 
     TlsBrokerMock(const std::string& cert_path, const std::string& key_path,
                   int connack_rc = 0, int listen_port = 0)
@@ -1091,13 +1091,21 @@ public:
         return proto_level_;
     }
 
-    void queue_publish(std::string topic, std::string payload)
+    void queue_publish(std::string topic, std::string payload,
+                       int qos = 0, bool retain = false)
     {
         std::lock_guard<std::mutex> lk(out_mu_);
-        outbox_.push_back(Out{std::move(topic), std::move(payload)});
+        outbox_.push_back(Out{std::move(topic), std::move(payload), qos, retain});
     }
 
-    // Close the active client connection to exercise the disconnect callback.
+    // Control hooks for reconnect and SUBACK edge cases; defaults keep the
+    // original broker behavior.
+    void set_connack_rc(int rc) { connack_rc_.store(rc); }
+    void set_withhold_connack(bool v) { withhold_connack_.store(v); }
+    void set_suback_grant(int code) { suback_grant_.store(code); }
+
+    // Close the active client connection abruptly to exercise the disconnect
+    // callback.
     void drop_client()
     {
         drop_.store(true, std::memory_order_release);
@@ -1133,7 +1141,7 @@ private:
     void send_connack(SSL* ssl)
     {
         std::vector<std::uint8_t> p{0x20, 0x02, 0x00,
-                                    static_cast<std::uint8_t>(connack_rc_)};
+                                    static_cast<std::uint8_t>(connack_rc_.load())};
         send_packet(ssl, p);
         got_connack_.store(true);
     }
@@ -1144,7 +1152,9 @@ private:
         encode_remaining(p, 2 + n);
         p.push_back(static_cast<std::uint8_t>(pid >> 8));
         p.push_back(static_cast<std::uint8_t>(pid & 0xff));
-        for (std::size_t i = 0; i < n; ++i) p.push_back(0);
+        const std::uint8_t grant =
+            static_cast<std::uint8_t>(suback_grant_.load() & 0xff);
+        for (std::size_t i = 0; i < n; ++i) p.push_back(grant);
         send_packet(ssl, p);
     }
 
@@ -1158,13 +1168,29 @@ private:
 
     void send_pub(SSL* ssl, const Out& o)
     {
-        std::vector<std::uint8_t> p{0x30};
-        encode_remaining(p, 2 + o.topic.size() + o.payload.size());
+        const int qos = o.qos < 0 ? 0 : (o.qos > 2 ? 2 : o.qos);
+        const bool with_pid = qos > 0;
+        const std::uint8_t flags = static_cast<std::uint8_t>(
+            0x30 | ((qos & 0x03) << 1) | (o.retain ? 0x01 : 0));
+        std::vector<std::uint8_t> p{flags};
+        encode_remaining(p, 2 + o.topic.size() + (with_pid ? 2 : 0) + o.payload.size());
         p.push_back(static_cast<std::uint8_t>(o.topic.size() >> 8));
         p.push_back(static_cast<std::uint8_t>(o.topic.size() & 0xff));
         p.insert(p.end(), o.topic.begin(), o.topic.end());
+        if (with_pid) {
+            std::uint16_t pid = next_out_pid_();
+            p.push_back(static_cast<std::uint8_t>(pid >> 8));
+            p.push_back(static_cast<std::uint8_t>(pid & 0xff));
+        }
         p.insert(p.end(), o.payload.begin(), o.payload.end());
         send_packet(ssl, p);
+    }
+
+    std::uint16_t next_out_pid_()
+    {
+        int v = out_pid_.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::uint16_t pid = static_cast<std::uint16_t>(v & 0xffff);
+        return pid == 0 ? 1 : pid;
     }
 
     int parse_sub(const std::uint8_t* vh, std::size_t rem, std::uint16_t& pid,
@@ -1244,7 +1270,9 @@ private:
                     proto_level_ = level;
                 }
             }
-            send_connack(ssl);
+            if (!withhold_connack_.load(std::memory_order_acquire)) {
+                send_connack(ssl);
+            }
             return true;
         }
         case 8: {  // SUBSCRIBE
@@ -1292,9 +1320,10 @@ private:
             }
             std::string payload;
             if (off <= rem) payload.assign(reinterpret_cast<const char*>(vh + off), rem - off);
+            const bool retain = (flags & 0x01) != 0;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                pubs_.push_back(Pub{topic, payload, qos});
+                pubs_.push_back(Pub{topic, payload, static_cast<int>(qos), retain});
             }
             if (qos == 1) {
                 std::vector<std::uint8_t> ack{0x40, 0x02,
@@ -1355,6 +1384,10 @@ private:
             if (n <= 0) {
                 const int e = SSL_get_error(ssl, n);
                 if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) continue;
+                // Consume a pending drop request here too: shutdown() wakes
+                // the read path, bypassing the top-of-loop check below, and a
+                // stale flag would close the client's next reconnect attempt.
+                drop_.exchange(false, std::memory_order_acq_rel);
                 break;
             }
             buf.append(tmp, static_cast<std::size_t>(n));
@@ -1388,7 +1421,10 @@ private:
     SSL_CTX* ctx_{nullptr};
     int fd_{-1};
     int port_{0};
-    int connack_rc_{0};
+    std::atomic<int> connack_rc_{0};
+    std::atomic<int> suback_grant_{0};
+    std::atomic<int> out_pid_{0};
+    std::atomic<bool> withhold_connack_{false};
     std::thread th_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> drop_{false};
