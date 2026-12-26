@@ -25,11 +25,24 @@
 #include "obn/json_lite.hpp"
 #include "obn/ssdp.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 static int fail_count = 0;
 
@@ -431,6 +444,135 @@ static void test_json_escape_in_device_info()
     CHECK(json.find("\\b") != std::string::npos);
 }
 
+#if !defined(_WIN32)
+// Reserve an unused local UDP port by binding a temporary socket.
+static int reserve_udp_port()
+{
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof a;
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    const int port = ntohs(a.sin_port);
+    ::close(fd);
+    return port;
+}
+
+static bool send_udp(int port, const std::string& payload)
+{
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(static_cast<uint16_t>(port));
+    bool ok = ::sendto(fd, payload.data(), payload.size(), 0,
+                       reinterpret_cast<sockaddr*>(&a), sizeof a) >= 0;
+    ::close(fd);
+    return ok;
+}
+
+// The listener receives real datagrams on loopback: malformed, empty and
+// non-Bambu packets are dropped; a valid advertisement triggers the callback
+// and fills Location from the sender address when the packet omits it.
+static void test_discovery_udp_loopback()
+{
+    const int port = reserve_udp_port();
+    CHECK(port > 0);
+    if (port <= 0) return;
+
+    obn::ssdp::Discovery disc;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> received;
+    auto cb = [&](std::string json) {
+        std::lock_guard<std::mutex> lk(mu);
+        received.push_back(std::move(json));
+        cv.notify_all();
+    };
+    CHECK(disc.start(port, cb));
+    CHECK(disc.running());
+
+    // A second start() while running only swaps the callback.
+    int old_calls = 0;
+    CHECK(disc.start(port, [&](std::string json) {
+        ++old_calls;
+        cb(std::move(json));
+    }));
+    CHECK(disc.running());
+
+    CHECK(send_udp(port, "not an ssdp packet"));
+    CHECK(send_udp(port, ""));
+    CHECK(send_udp(port,
+        "NOTIFY * HTTP/1.1\r\nHost: 239.255.255.250:2021\r\n"
+        "NT: urn:schemas-upnp-org:device:Basic:1\r\n\r\n"));
+    const std::string good =
+        "NOTIFY * HTTP/1.1\r\nHost: 239.255.255.250:2021\r\n"
+        "USN: SYNTHDEV42\r\nDevModel.bambu.com: O1D\r\n"
+        "DevName.bambu.com: Loopback Printer\r\n\r\n";
+    CHECK(send_udp(port, good));
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(3), [&] { return !received.empty(); });
+    }
+    CHECK(!received.empty());
+    CHECK(old_calls >= 1);
+    if (!received.empty()) {
+        auto doc = obn::json::parse(received.back());
+        CHECK(doc.has_value());
+        CHECK(doc && doc->find("dev_id").as_string() == "SYNTHDEV42");
+        CHECK(doc && doc->find("dev_ip").as_string() == "127.0.0.1");
+        CHECK(doc && doc->find("dev_name").as_string() == "Loopback Printer");
+    }
+
+    disc.stop();
+    CHECK(!disc.running());
+    disc.stop();   // idempotent
+
+    // Port is free again after stop(), so the same listener restarts.
+    CHECK(disc.start(port, nullptr));
+    disc.stop();
+}
+
+// A conflicting bind fails cleanly and leaves the listener stopped.
+static void test_discovery_bind_conflict()
+{
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = 0;
+    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    socklen_t len = sizeof a;
+    int port = 0;
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0)
+        port = ntohs(a.sin_port);
+    CHECK(port > 0);
+
+    obn::ssdp::Discovery disc;
+    CHECK(!disc.start(port, nullptr));
+    CHECK(!disc.running());
+
+    disc.stop();
+    ::close(fd);
+    // Once the blocking socket is released the listener can bind.
+    CHECK(disc.start(port, nullptr));
+    disc.stop();
+}
+#endif
+
 int main()
 {
     test_notify_nt_golden();
@@ -447,6 +589,10 @@ int main()
     test_unknown_model_passthrough();
     test_404_response_accepted();
     test_json_escape_in_device_info();
+#if !defined(_WIN32)
+    test_discovery_udp_loopback();
+    test_discovery_bind_conflict();
+#endif
 
     // D-08 guard: read_fixture increments fail_count and prints an absolute
     // path on a missing/renamed file; any non-zero count means the suite
