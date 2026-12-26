@@ -6,6 +6,7 @@
 
 #include "obn/auth.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -195,6 +196,89 @@ void test_persist_is_private(Result& r)
 }
 #endif
 
+// Malformed JSON and non-ISO expiry strings load safely; identifier is only
+// copied when has_identifier is true.
+void test_load_malformed_and_identifier(Result& r)
+{
+    std::string path = tmp_path("malformed");
+    {
+        std::ofstream out(path);
+        out << "{not json";
+    }
+    {
+        obn::auth::Store store(path);
+        store.load();
+        auto s = store.snapshot();
+        EXPECT(r, s.access_token.empty());
+        EXPECT(r, s.region == "GLOBAL");
+        EXPECT(r, !s.has_identifier);
+        EXPECT(r, store.needs_refresh() == true);
+    }
+    {
+        std::ofstream out(path, std::ios::trunc);
+        out << "{\"region\":\"CN\",\"access_token\":\"tok\",\"user_id\":\"9\","
+               "\"expires_at\":\"not-a-date\",\"has_identifier\":true,"
+               "\"identifier\":77}\n";
+    }
+    {
+        obn::auth::Store store(path);
+        store.load();
+        auto s = store.snapshot();
+        EXPECT(r, s.access_token == "tok");
+        EXPECT(r, s.region == "CN");
+        EXPECT(r, s.has_identifier == true);
+        EXPECT(r, s.identifier == 77);
+        EXPECT(r, s.expires_at.time_since_epoch().count() == 0);
+        EXPECT(r, store.needs_refresh() == false);   // unknown expiry never refreshes
+    }
+    fs::remove(path);
+}
+
+// update_tokens() keeps the refresh token unless a new one is supplied;
+// update_profile() only overwrites non-empty fields and persists.
+void test_update_tokens_and_profile(Result& r)
+{
+    std::string path = tmp_path("updates");
+    {
+        obn::auth::Store store(path);
+        obn::auth::Session s;
+        s.access_token = "old";
+        s.refresh_token = "keep";
+        s.user_id = "1";
+        store.set(s);
+    }
+    {
+        obn::auth::Store store(path);
+        store.load();
+        store.update_tokens("new", "", std::chrono::seconds(3600));
+        auto s = store.snapshot();
+        EXPECT(r, s.access_token == "new");
+        EXPECT(r, s.refresh_token == "keep");
+        EXPECT(r, store.needs_refresh(std::chrono::seconds(10)) == false);
+        store.update_tokens("new2", "r2", std::chrono::seconds(60));
+        EXPECT(r, store.snapshot().refresh_token == "r2");
+
+        store.update_profile("2", "Name", "", "", "acct", true, 42);
+        auto p = store.snapshot();
+        EXPECT(r, p.user_id == "2");
+        EXPECT(r, p.user_name == "Name");
+        EXPECT(r, p.account == "acct");
+        EXPECT(r, p.has_identifier == true);
+        EXPECT(r, p.identifier == 42);
+        EXPECT(r, p.nick_name.empty());
+        EXPECT(r, p.access_token == "new2");
+    }
+    {
+        obn::auth::Store store(path);
+        store.load();
+        auto p = store.snapshot();
+        EXPECT(r, p.user_name == "Name");
+        EXPECT(r, p.has_identifier == true);
+        EXPECT(r, p.identifier == 42);
+    }
+    fs::remove(path);
+}
+
 int main()
 {
     Result r;
@@ -207,6 +291,8 @@ int main()
     test_update_firmware_beta(r);
     test_load_legacy_json(r);
     test_clear_resets_beta(r);
+    test_load_malformed_and_identifier(r);
+    test_update_tokens_and_profile(r);
     std::printf("auth_persist_test: %d passed, %d failed\n", r.passed, r.failed);
     return r.failed == 0 ? 0 : 1;
 }

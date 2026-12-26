@@ -216,23 +216,21 @@ OBN_ABI int bambu_network_get_my_token(void* agent,
 
 OBN_ABI int bambu_network_get_user_info(void* agent, int* identifier)
 {
-    if (identifier) *identifier = 0;
+    // Stock only has a numeric identifier when the fetched profile carried
+    // one; the inline login envelope does not, and stock then returns -1.
+    if (identifier) *identifier = -1;
+    int rc = -1;
     if (auto* a = as_agent(agent)) {
         if (a->user_logged_in()) {
-            if (identifier) {
-                // Studio uses `int` but Bambu user_ids are 32-bit unsigned
-                // values on the wire, often above INT_MAX. std::stoi
-                // would throw out_of_range there, which unwinds through the
-                // ABI boundary and aborts. Use stoll and bit-cast.
-                try {
-                    long long v = std::stoll(a->user_session_snapshot().user_id);
-                    *identifier = static_cast<int>(static_cast<unsigned int>(v));
-                } catch (...) { *identifier = 0; }
+            auto s = a->user_session_snapshot();
+            if (s.has_identifier) {
+                if (identifier) *identifier = s.identifier;
+                rc = BAMBU_NETWORK_SUCCESS;
             }
         }
     }
-    OBN_INFO("get_user_info -> id=%d", identifier ? *identifier : 0);
-    return BAMBU_NETWORK_SUCCESS;
+    OBN_INFO("get_user_info -> rc=%d id=%d", rc, identifier ? *identifier : -1);
+    return rc;
 }
 
 OBN_ABI std::string bambu_network_get_bambulab_host(void* agent)

@@ -3539,7 +3539,7 @@ int Agent::apply_login_info(const std::string& login_info_json)
     // into the envelope; that's the common case and halves login latency.
     // Fall back to the network fetch otherwise (shape A).
     if (have_profile_inline) {
-        auth_store_->update_profile(user_id, user_name, nick_name, avatar);
+        auth_store_->update_profile(user_id, user_name, nick_name, avatar, account);
         OBN_INFO("change_user: hello %s (uid=%s, inline profile)",
                  user_name.empty() ? nick_name.c_str() : user_name.c_str(),
                  user_id.c_str());
@@ -3547,7 +3547,9 @@ int Agent::apply_login_info(const std::string& login_info_json)
         auto prof = obn::cloud::get_profile(s.region, s.access_token);
         if (prof.ok) {
             auth_store_->update_profile(prof.user_id, prof.user_name,
-                                        prof.nick_name, prof.avatar);
+                                        prof.nick_name, prof.avatar,
+                                        prof.account, prof.has_identifier,
+                                        prof.identifier);
             auth_store_->update_firmware_beta(prof.firmware_beta_open);
             OBN_INFO("change_user: hello %s (uid=%s, beta_fw=%d)",
                      prof.user_name.empty() ? prof.nick_name.c_str() : prof.user_name.c_str(),

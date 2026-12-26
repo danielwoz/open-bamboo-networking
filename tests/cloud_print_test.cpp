@@ -1288,6 +1288,44 @@ static void test_app_cert_status_fetch_paths()
           "response missing cert or crl");
 }
 
+static void test_cloud_profile_identifier()
+{
+    PipelineHarness h("profile_id");
+    CHECK(h.http.ok());
+    if (!h.http.ok()) return;
+    obn::config::load_or_create(h.dir.string());
+    auto& http = h.http;
+
+    http.script("GET", "/v1/user-service/my/profile", 200,
+                R"({"name":"N1","nickName":"NickCamel","avatar":"A1",)"
+                R"("account":"acc1","uid":42,"setting":{"isFirmwareBetaOpen":true},)"
+                R"("identifier":"77"})");
+    {
+        auto p = obn::cloud::get_profile("", "tok");
+        CHECK(p.ok && p.user_id == "42" && p.user_name == "N1");
+        CHECK(p.nick_name == "NickCamel" && p.avatar == "A1" && p.account == "acc1");
+        CHECK(p.firmware_beta_open);
+        CHECK(p.has_identifier && p.identifier == 77);
+    }
+    http.script("GET", "/v1/user-service/my/profile", 200,
+                R"({"uidStr":"U2","name":"N2","nickname":"nick2","identifier":88})");
+    {
+        auto p = obn::cloud::get_profile("", "tok");
+        CHECK(p.ok && p.user_id == "U2" && p.nick_name == "nick2");
+        CHECK(p.has_identifier && p.identifier == 88);
+    }
+    http.script("GET", "/v1/user-service/my/profile", 200,
+                R"({"uidStr":"U3","name":"N3","nickname":"nick3","identifier":"bad"})");
+    {
+        auto p = obn::cloud::get_profile("", "tok");
+        CHECK(p.ok && p.user_id == "U3" && !p.has_identifier);
+    }
+    http.script("GET", "/v1/user-service/my/profile", 200, "not json");
+    CHECK(obn::cloud::get_profile("", "tok").error_message.rfind("bad JSON", 0) == 0);
+    http.script("GET", "/v1/user-service/my/profile", 404, "missing");
+    CHECK(obn::cloud::get_profile("", "tok").error_message == "http 404");
+}
+
 int main()
 {
     test_ams_mapping2_sentinel_from_flat();
@@ -1356,6 +1394,8 @@ int main()
 
     test_app_cert_status_fetch_paths();
     test_app_cert_status_blocked_cloud();
+
+    test_cloud_profile_identifier();
 
     if (fail_count) {
         std::fprintf(stderr, "%d test(s) failed\n", fail_count);

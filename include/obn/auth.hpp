@@ -32,6 +32,10 @@ struct Session {
     std::string nick_name;
     std::string avatar;
     bool firmware_beta_open = false; // from GET /v1/user-service/my/profile setting.isFirmwareBetaOpen
+    // Numeric profile identifier used by the legacy get_user_info ABI. Only
+    // valid when has_identifier is true (the login envelope may omit it).
+    bool        has_identifier = false;
+    int         identifier     = -1;
 
     bool logged_in() const { return !access_token.empty() && !user_id.empty(); }
 };
@@ -57,7 +61,10 @@ public:
     void update_profile(const std::string& user_id,
                         const std::string& user_name,
                         const std::string& nick_name,
-                        const std::string& avatar);
+                        const std::string& avatar,
+                        const std::string& account = "",
+                        bool               has_identifier = false,
+                        int                identifier = -1);
 
     // Update the firmware beta flag independently of other profile fields.
     void update_firmware_beta(bool open);

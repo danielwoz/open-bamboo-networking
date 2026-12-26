@@ -382,6 +382,16 @@ ProfileResult get_profile(const std::string& region,
     // setting.isFirmwareBetaOpen controls whether the cloud firmware
     // endpoint returns beta firmware entries for this user's devices.
     r.firmware_beta_open = root->find("setting.isFirmwareBetaOpen").as_bool();
+    {
+        auto idv = root->find("identifier");
+        if (idv.is_number()) {
+            r.has_identifier = true;
+            r.identifier = static_cast<int>(idv.as_int(-1));
+        } else if (idv.is_string() && !idv.as_string().empty()) {
+            try { r.identifier = std::stoi(idv.as_string()); r.has_identifier = true; }
+            catch (...) {}
+        }
+    }
     r.ok = true;
     return r;
 }
