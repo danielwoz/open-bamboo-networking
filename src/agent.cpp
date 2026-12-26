@@ -58,6 +58,13 @@ constexpr auto kLanWatchdogTick    = std::chrono::seconds(2);
 // within one session.
 constexpr auto kAppCertRetryAfterFailure = std::chrono::minutes(10);
 
+// Stock 02.09.02.50 app_cert_install reply window and retry cadence. A reply
+// arriving within ~8 s is accepted; replies at ~10 s or later are ignored and
+// the stock plugin publishes a fresh app_cert_list / app_cert_install pair
+// about 13 s after the previous one.
+constexpr auto kAppCertStockReplyTimeout = std::chrono::seconds(10);
+constexpr auto kAppCertStockRetryInterval = std::chrono::seconds(13);
+
 std::string trim_ip_string(std::string s)
 {
     while (!s.empty() &&
@@ -394,6 +401,12 @@ bool Agent::teardown_lan_session_for(const std::string& only_dev_id)
         std::lock_guard<std::mutex> lk(mu_);
         app_cert_install_sent_.erase(disconnected_dev);
         app_cert_install_cooldown_.erase(disconnected_dev);
+        app_cert_provision_inflight_.erase(disconnected_dev);
+        app_cert_list_seq_.erase(disconnected_dev);
+        app_cert_install_seq_.erase(disconnected_dev);
+        app_cert_install_deadline_.erase(disconnected_dev);
+        app_cert_retry_at_.erase(disconnected_dev);
+        lan_report_seen_.erase(disconnected_dev);
     }
     return true;
 }
@@ -666,9 +679,24 @@ void Agent::ensure_lan_watchdog_running()
 void Agent::lan_watchdog_loop()
 {
     for (;;) {
+        std::chrono::steady_clock::duration wait = kLanWatchdogTick;
+        if (obn::config::current().stock_parity) {
+            // Wake early for a pending app-cert provisioning retry so it
+            // tracks the stock plugin's ~13 s cadence rather than snapping to
+            // the 2 s watchdog tick.
+            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> mlk(mu_);
+            for (const auto& kv : app_cert_retry_at_) {
+                if (app_cert_install_sent_.count(kv.first)) continue;
+                const auto rem = kv.second - now;
+                if (rem < wait) wait = rem;
+            }
+        }
+        if (wait < std::chrono::milliseconds(50))
+            wait = std::chrono::milliseconds(50);
         {
             std::unique_lock<std::mutex> lk(lan_watchdog_mu_);
-            if (lan_watchdog_cv_.wait_for(lk, kLanWatchdogTick,
+            if (lan_watchdog_cv_.wait_for(lk, wait,
                     [this] { return !lan_watchdog_active_; }))
                 return; // stop requested
         }
@@ -693,6 +721,7 @@ void Agent::lan_watchdog_loop()
             // re-prefer it once telemetry resumes.
             autostart_lan_if_selected(dev);
         }
+        cert_provision_retry_tick();
     }
 }
 
@@ -748,6 +777,12 @@ void Agent::notify_local_connected(int status, const std::string& dev_id, const 
             std::lock_guard<std::mutex> lk(mu_);
             app_cert_install_sent_.erase(dev_id);
             app_cert_install_cooldown_.erase(dev_id);
+            app_cert_provision_inflight_.erase(dev_id);
+            app_cert_list_seq_.erase(dev_id);
+            app_cert_install_seq_.erase(dev_id);
+            app_cert_install_deadline_.erase(dev_id);
+            app_cert_retry_at_.erase(dev_id);
+            lan_report_seen_.erase(dev_id);
         }
         lan_report_failback(dev_id);
     }
@@ -1264,21 +1299,59 @@ void Agent::harvest_security_report(const std::string& dev_id,
     const std::string command = sec.find("command").as_string();
 
     if (command == "app_cert_install") {
+        const bool stock_parity = obn::config::current().stock_parity;
+        const std::string seq = sec.find("sequence_id").as_string();
         const std::string result = sec.find("result").as_string();
         const std::string printer_cert = sec.find("printer_cert").as_string();
+        if (stock_parity) {
+            const auto now = std::chrono::steady_clock::now();
+            bool matched = false, late = false;
+            std::string pending;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (app_cert_install_sent_.count(dev_id)) return;
+                auto it = app_cert_install_seq_.find(dev_id);
+                if (it != app_cert_install_seq_.end()) pending = it->second;
+                matched = !pending.empty() && seq == pending;
+                auto dit = app_cert_install_deadline_.find(dev_id);
+                late = dit != app_cert_install_deadline_.end() && now >= dit->second;
+                if (matched && late) {
+                    app_cert_install_seq_.erase(dev_id);
+                    app_cert_install_deadline_.erase(dev_id);
+                }
+            }
+            if (!matched || late) {
+                OBN_WARN("app_cert_install dev=%s: ignoring %s reply seq=%s "
+                         "(pending=%s timeout=%d)",
+                         dev_id.c_str(), late ? "late" : "stale", seq.c_str(),
+                         pending.empty() ? "<none>" : pending.c_str(), late ? 1 : 0);
+                app_cert_cv_.notify_all();
+                return;
+            }
+        }
         if (result != "SUCCESS" || printer_cert.empty()) {
             OBN_WARN("app_cert_install dev=%s: result=%s printer_cert=%s",
                      dev_id.c_str(),
                      result.empty() ? "<none>" : result.c_str(),
                      printer_cert.empty() ? "absent" : "present");
-            // Record the refusal and wake any wait_for_app_cert(): without this
-            // every signed publish waited out its full timeout (8 s, on the
-            // caller's thread, which is the slicer's UI thread) for an ack the
-            // printer had already declined.
-            {
+            if (stock_parity) {
+                // Stock retries the list+install pair on its own cadence
+                // instead of entering a long negative cache.
+                std::lock_guard<std::mutex> lk(mu_);
+                app_cert_install_seq_.erase(dev_id);
+                app_cert_install_deadline_.erase(dev_id);
+                if (!app_cert_retry_at_.count(dev_id))
+                    app_cert_retry_at_[dev_id] =
+                        std::chrono::steady_clock::now() + kAppCertStockRetryInterval;
+            } else {
+                // Record the refusal and wake any wait_for_app_cert(): without
+                // this every signed publish waited out its full timeout (8 s,
+                // on the caller's thread, which is the slicer's UI thread) for
+                // an ack the printer had already declined.
                 std::lock_guard<std::mutex> lk(mu_);
                 app_cert_install_cooldown_[dev_id] =
                     std::chrono::steady_clock::now() + kAppCertRetryAfterFailure;
+                app_cert_provision_inflight_.erase(dev_id);
             }
             app_cert_cv_.notify_all();
             return;
@@ -1337,6 +1410,11 @@ void Agent::harvest_security_report(const std::string& dev_id,
             std::lock_guard<std::mutex> lk(mu_);
             certified_devs_.insert(dev_id);
             app_cert_install_cooldown_.erase(dev_id);
+            app_cert_provision_inflight_.erase(dev_id);
+            app_cert_list_seq_.erase(dev_id);
+            app_cert_install_seq_.erase(dev_id);
+            app_cert_install_deadline_.erase(dev_id);
+            app_cert_retry_at_.erase(dev_id);
             if (cert_on_disk && lan_session_ && lan_session_->dev_id() == dev_id)
                 ip = lan_session_->dev_ip();
         }
@@ -1358,24 +1436,48 @@ void Agent::harvest_security_report(const std::string& dev_id,
     if (command == "app_cert_list") {
         // {"security":{"command":"app_cert_list","cert_ids":["<serial><issuer>", ...],
         //              "result":"SUCCESS","type":"app"}}
+        const bool stock_parity = obn::config::current().stock_parity;
+        const std::string seq = sec.find("sequence_id").as_string();
+        if (stock_parity) {
+            std::string pending;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = app_cert_list_seq_.find(dev_id);
+                if (it != app_cert_list_seq_.end()) pending = it->second;
+                if (pending.empty() || seq != pending) {
+                    OBN_WARN("app_cert_list dev=%s: ignoring stale reply seq=%s "
+                             "(pending=%s)",
+                             dev_id.c_str(), seq.c_str(),
+                             pending.empty() ? "<none>" : pending.c_str());
+                    return;
+                }
+                app_cert_list_seq_.erase(dev_id);
+            }
+        }
         const std::string result = sec.find("result").as_string();
         if (result != "SUCCESS") {
             OBN_WARN("app_cert_list dev=%s: result=%s", dev_id.c_str(),
                      result.empty() ? "<none>" : result.c_str());
-            return;
+        } else {
+            std::set<std::string> ids;
+            // Bind the Value to a named temporary: as_array() returns a reference
+            // into it, so iterating the find() rvalue directly would dangle.
+            const obn::json::Value cert_ids = sec.find("cert_ids");
+            for (const auto& e : cert_ids.as_array()) {
+                std::string id = e.as_string();
+                if (!id.empty()) ids.insert(std::move(id));
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                app_certs_by_dev_[dev_id] = std::move(ids);
+                OBN_INFO("app_cert_list dev=%s: printer trusts %zu app cert(s)",
+                         dev_id.c_str(), app_certs_by_dev_[dev_id].size());
+            }
         }
-        std::set<std::string> ids;
-        // Bind the Value to a named temporary: as_array() returns a reference
-        // into it, so iterating the find() rvalue directly would dangle.
-        const obn::json::Value cert_ids = sec.find("cert_ids");
-        for (const auto& e : cert_ids.as_array()) {
-            std::string id = e.as_string();
-            if (!id.empty()) ids.insert(std::move(id));
-        }
-        std::lock_guard<std::mutex> lk(mu_);
-        app_certs_by_dev_[dev_id] = std::move(ids);
-        OBN_INFO("app_cert_list dev=%s: printer trusts %zu app cert(s)",
-                 dev_id.c_str(), app_certs_by_dev_[dev_id].size());
+        // Stock 02.09.02.50 sends security.app_cert_install after the
+        // app_cert_list reply (success or refusal); parity follows that order.
+        if (obn::config::current().stock_parity)
+            send_app_cert_install_after_list(dev_id);
         return;
     }
 }
@@ -1538,6 +1640,32 @@ void Agent::maybe_install_app_cert(const std::string& dev_id)
 {
     if (dev_id.empty()) return;
 
+    if (obn::config::current().stock_parity) {
+        // Stock 02.09.02.50 starts app-cert provisioning when the first LAN
+        // report arrives or, over cloud MQTT, when the first full
+        // push_status snapshot (msg 0) arrives; security.app_cert_list is
+        // then followed by app_cert_install after its reply. Studio's
+        // install_device_cert call only marks intent; do not publish while
+        // the session is unconnected, no triggering report/snapshot has
+        // arrived, or the flow is already running.
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (app_cert_install_sent_.count(dev_id)) return;
+            if (app_cert_provision_inflight_.count(dev_id)) return;
+            auto it = app_cert_install_cooldown_.find(dev_id);
+            if (it != app_cert_install_cooldown_.end() &&
+                std::chrono::steady_clock::now() < it->second)
+                return;
+            // Stock provisions when the first LAN report arrives.
+            if (!lan_report_seen_.count(dev_id))
+                return;
+        }
+        if (!app_cert_provision_transport_ready(dev_id)) return;
+        if (!obn::signing::slicer_app_cert_usable()) return;
+        start_app_cert_provision(dev_id);
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (app_cert_install_sent_.count(dev_id))
@@ -1556,6 +1684,91 @@ void Agent::maybe_install_app_cert(const std::string& dev_id)
     // Fire-and-forget: latch app_cert_install_sent_ only when
     // harvest_security_report sees result=SUCCESS + printer_cert.
     (void)request_app_cert_install(dev_id);
+}
+
+void Agent::start_app_cert_provision(const std::string& dev_id)
+{
+    if (dev_id.empty() || !obn::config::current().stock_parity) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (app_cert_install_sent_.count(dev_id)) return;
+        if (app_cert_provision_inflight_.count(dev_id)) return;
+        auto it = app_cert_install_cooldown_.find(dev_id);
+        if (it != app_cert_install_cooldown_.end() &&
+            std::chrono::steady_clock::now() < it->second)
+            return;
+        if (!lan_report_seen_.count(dev_id))
+            return;
+        app_cert_provision_inflight_.insert(dev_id);
+    }
+    if (!app_cert_provision_transport_ready(dev_id)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_provision_inflight_.erase(dev_id);
+        return;
+    }
+    if (!obn::signing::slicer_app_cert_usable()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_provision_inflight_.erase(dev_id);
+        return;
+    }
+    ensure_lan_watchdog_running();
+    OBN_INFO("stock_parity: app_cert_list dev=%s after first report or full cloud snapshot",
+             dev_id.c_str());
+    if (!request_app_cert_list(dev_id)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_provision_inflight_.erase(dev_id);
+    }
+}
+
+void Agent::send_app_cert_install_after_list(const std::string& dev_id)
+{
+    if (dev_id.empty() || !obn::config::current().stock_parity) return;
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        active = app_cert_provision_inflight_.count(dev_id) != 0 &&
+                 app_cert_install_sent_.count(dev_id) == 0;
+    }
+    if (!active) return;
+    if (!request_app_cert_install(dev_id)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_provision_inflight_.erase(dev_id);
+    }
+}
+
+void Agent::cert_provision_retry_tick()
+{
+    if (!obn::config::current().stock_parity) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::string> due;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& kv : app_cert_retry_at_) {
+            if (app_cert_install_sent_.count(kv.first)) continue;
+            if (now >= kv.second) due.push_back(kv.first);
+        }
+        for (const auto& dev : due) {
+            app_cert_provision_inflight_.erase(dev);
+            app_cert_list_seq_.erase(dev);
+            app_cert_install_seq_.erase(dev);
+            app_cert_install_deadline_.erase(dev);
+            app_cert_retry_at_.erase(dev);
+        }
+    }
+    if (due.empty()) return;
+    for (const auto& dev : due) {
+        bool seen = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            seen = lan_report_seen_.count(dev) != 0;
+        }
+        if (!seen) continue;
+        if (!app_cert_provision_transport_ready(dev)) continue;
+        if (!obn::signing::slicer_app_cert_usable()) continue;
+        OBN_INFO("stock_parity: cert provisioning retry dev=%s",
+                 dev.c_str());
+        start_app_cert_provision(dev);
+    }
 }
 
 void Agent::rescue_cloud_liveview(const std::string& dev_id,
@@ -2025,6 +2238,22 @@ void Agent::notify_local_message(const std::string& dev_id, const std::string& j
     harvest_tutk_server_status(dev_id, json);
     harvest_access_code(dev_id, json);
     rescue_cloud_liveview(dev_id, json);
+
+    // The stock plugin does not forward raw security replies to the slicer
+    // and starts app-cert provisioning when the first LAN report arrives.
+    // Keep that external sequence when stock_parity is on.
+    const bool stock_parity = obn::config::current().stock_parity;
+    const bool security_reply = stock_parity &&
+        json.find("\"security\"") != std::string::npos &&
+        json.find("app_cert") != std::string::npos;
+    if (stock_parity && !security_reply) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            lan_report_seen_.insert(dev_id);
+        }
+        start_app_cert_provision(dev_id);
+    }
+    if (security_reply) return;
 
     // LAN telemetry is authoritative: stamp the report and, on the first one,
     // defer-close the cloud report subscription for this device.
@@ -2685,10 +2914,12 @@ bool Agent::ensure_ssdp_discovery_running()
 void Agent::install_device_cert(const std::string& dev_id, bool lan_only)
 {
     // Stock: Studio calls this ~1 Hz and after on_printer_connected. Primary
-    // wire is MQTT security.app_cert_install (research/08.04-lan.md); the
-    // printer replies with printer_cert and Studio gets
-    // on_message("device_cert_installed"). lan_only mirrors
-    // is_lan_mode_printer(); OBN uses the same MQTT path for both.
+    // wire is MQTT security.app_cert_list / app_cert_install
+    // (research/08.04-lan.md); the printer replies with printer_cert and
+    // Studio gets on_message("device_cert_installed"). lan_only mirrors
+    // is_lan_mode_printer(); OBN uses the same MQTT path for both. Under
+    // stock_parity, calls before the triggering LAN report or full cloud
+    // push_status snapshot only record intent and publish nothing.
     (void)lan_only;
     if (dev_id.empty()) return;
 
@@ -2761,31 +2992,63 @@ bool Agent::request_app_cert_install(const std::string& dev_id)
     const std::string app_cert = obn::signing::slicer_cert_pem();
     const std::string crl = obn::signing::slicer_crl_pem();
     const std::string seq = now_seq_id();
+    const bool stock_parity = obn::config::current().stock_parity;
 
     // The printer stores the app cert chain + CRL and replies on the report topic
     // with its own device certificate in `printer_cert` (picked up by harvest_security_report).
     std::string msg;
     msg.reserve(app_cert.size() + crl.size() + 128);
-    msg += R"({"security":{"sequence_id":")";
-    msg += seq;
-    msg += R"(","command":"app_cert_install","app_cert":)";
-    msg += obn::json::escape(app_cert);
-    msg += ",\"crl\":";
-    msg += obn::json::escape(crl);
+    if (stock_parity) {
+        // Stock 02.09.02.50 emits the security object's keys alphabetically.
+        msg += R"({"security":{"app_cert":)";
+        msg += obn::json::escape(app_cert);
 #if ABI_VERSION >= 0x020804
-    // Stock agents send these from 02.08.04 on; some firmware (H3C
-    // 01.01.03.00) does not trust the cert without them.
-    msg += R"(,"c_type":"studio","c_capability":1)";
+        // Stock agents send these from 02.08.04 on; some firmware (H3C
+        // 01.01.03.00) does not trust the cert without them.
+        msg += R"(,"c_capability":1,"c_type":"studio")";
 #endif
-    msg += "}}";
+        msg += R"(,"command":"app_cert_install","crl":)";
+        msg += obn::json::escape(crl);
+        msg += R"(,"sequence_id":")";
+        msg += seq;
+        msg += "\"}}";
+    } else {
+        msg += R"({"security":{"sequence_id":")";
+        msg += seq;
+        msg += R"(","command":"app_cert_install","app_cert":)";
+        msg += obn::json::escape(app_cert);
+        msg += ",\"crl\":";
+        msg += obn::json::escape(crl);
+#if ABI_VERSION >= 0x020804
+        msg += R"(,"c_type":"studio","c_capability":1)";
+#endif
+        msg += "}}";
+    }
 
-    int rc = send_message(dev_id, msg, /*qos=*/0);
+    if (stock_parity) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_install_seq_[dev_id] = seq;
+        app_cert_install_deadline_[dev_id] = now + kAppCertStockReplyTimeout;
+        if (!app_cert_retry_at_.count(dev_id))
+            app_cert_retry_at_[dev_id] = now + kAppCertStockRetryInterval;
+    }
+    // Stock publishes app_cert_list / app_cert_install at QoS 1 on cloud
+    // MQTT; LAN publishes are always QoS 0. The default OBN mode keeps QoS 0.
+    const int qos = stock_parity ? 1 : 0;
+    int rc = send_message(dev_id, msg, qos);
     if (rc != BAMBU_NETWORK_SUCCESS) {
         OBN_WARN("app_cert_install dev=%s: publish failed rc=%d",
                  dev_id.c_str(), rc);
+        if (stock_parity) {
+            std::lock_guard<std::mutex> lk(mu_);
+            app_cert_install_seq_.erase(dev_id);
+            app_cert_install_deadline_.erase(dev_id);
+        }
         return false;
     }
-    OBN_INFO("app_cert_install dev=%s: request published", dev_id.c_str());
+    OBN_INFO("app_cert_install dev=%s: request published seq=%s",
+             dev_id.c_str(), seq.c_str());
     return true;
 }
 
@@ -2794,15 +3057,36 @@ bool Agent::request_app_cert_list(const std::string& dev_id)
     // The printer answers on the report topic with a cert_ids array, harvested
     // by harvest_security_report. Without "type":"app" firmware replies
     // result=FAIL and no list (research/10.02-secrets.md).
-    const std::string msg =
-        std::string(R"({"security":{"sequence_id":")") + now_seq_id() +
-        R"(","command":"app_cert_list","type":"app"}})";
-    int rc = send_message(dev_id, msg, /*qos=*/0);
+    const std::string seq = now_seq_id();
+    const bool stock_parity = obn::config::current().stock_parity;
+    // Stock 02.09.02.50 emits the security object's keys alphabetically:
+    // command, sequence_id, type.
+    const std::string msg = stock_parity
+        ? std::string(R"({"security":{"command":"app_cert_list","sequence_id":")") + seq +
+              R"(","type":"app"}})"
+        : std::string(R"({"security":{"sequence_id":")") + seq +
+              R"(","command":"app_cert_list","type":"app"}})";
+    if (stock_parity) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_list_seq_[dev_id] = seq;
+        app_cert_retry_at_[dev_id] = now + kAppCertStockRetryInterval;
+    }
+    // Stock publishes app_cert_list / app_cert_install at QoS 1 on cloud
+    // MQTT; LAN publishes are always QoS 0. The default OBN mode keeps QoS 0.
+    const int qos = stock_parity ? 1 : 0;
+    int rc = send_message(dev_id, msg, qos);
     if (rc != BAMBU_NETWORK_SUCCESS) {
         OBN_WARN("app_cert_list dev=%s: publish failed rc=%d",
                  dev_id.c_str(), rc);
+        if (stock_parity) {
+            std::lock_guard<std::mutex> lk(mu_);
+            app_cert_list_seq_.erase(dev_id);
+        }
         return false;
     }
+    OBN_INFO("app_cert_list dev=%s: request published seq=%s",
+             dev_id.c_str(), seq.c_str());
     return true;
 }
 
@@ -2977,6 +3261,13 @@ std::map<std::string, std::string> Agent::cloud_api_http_headers() const
     h["Accept"]        = "application/json";
     h["Content-Type"]  = "application/json";
     return h;
+}
+
+bool Agent::app_cert_provision_transport_ready(const std::string& dev_id) const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    return lan_session_ && lan_session_->dev_id() == dev_id &&
+           lan_session_->is_connected();
 }
 
 std::string Agent::cloud_user_id() const

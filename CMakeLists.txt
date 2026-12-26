@@ -1146,6 +1146,26 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     )
     add_test(NAME cloud_print COMMAND cloud_print_test)
 
+    # Stock-parity LAN app-cert provisioning loopback test (MQTT broker mock).
+    add_executable(lan_provisioning_test tests/lan_provisioning_test.cpp
+        tests/lan_mocks.hpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(lan_provisioning_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(lan_provisioning_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(lan_provisioning_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+        Threads::Threads
+    )
+    add_test(NAME lan_provisioning COMMAND lan_provisioning_test)
+
     # In-process tests for obn::Agent itself: SSDP bind-detect lookup,
     # firmware JSON rendering, synthetic subtask ids, selected-printer memory
     # from issue #78 and cloud callback registration. No printer is contacted,

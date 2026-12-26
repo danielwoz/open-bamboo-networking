@@ -225,6 +225,19 @@ public:
     // wait for the reply.
     void maybe_install_app_cert(const std::string& dev_id);
 
+    // Stock-plugin parity provisioning (obn.conf stock_parity): after the
+    // first LAN report or the first full cloud push_status snapshot (msg 0),
+    // publish security.app_cert_list and send security.app_cert_install when
+    // the query's report arrives, matching the stock plugin's wire order for
+    // 02.09.02.50. install_device_cert() cannot start provisioning before that
+    // report or snapshot has been seen.
+    void start_app_cert_provision(const std::string& dev_id);
+    void send_app_cert_install_after_list(const std::string& dev_id);
+    // stock_parity: retries the app_cert_list / app_cert_install pair while
+    // the printer has not acknowledged the install within the stock reply
+    // window. Called from the LAN watchdog tick.
+    void cert_provision_retry_tick();
+
     // Starts/stops the LAN SSDP listener that feeds on_ssdp_msg_fn. Bambu
     // printers send NOTIFY every 5 s on UDP port 2021. Returns true if the
     // listener is running after the call.
@@ -469,6 +482,9 @@ public:
     std::string device_display_name_for_ip(const std::string& dev_ip) const;
     // Bearer + optional Studio certification headers for api.bambulab.com.
     std::map<std::string, std::string> cloud_api_http_headers() const;
+    // True when app-cert provisioning can be published over a connected LAN
+    // session or a connected/subscribed cloud session for dev_id.
+    bool app_cert_provision_transport_ready(const std::string& dev_id) const;
 
     // ------------------------------------------------------------------
     // User preset cache (bambu_network_get_setting_list2 -> get_user_presets).
@@ -707,8 +723,26 @@ private:
     // this MQTT session. Set in harvest_security_report, not at publish.
     // Cleared on LAN disconnect so Studio can re-provision. Guarded by mu_.
     std::set<std::string> app_cert_install_sent_;
-    // stock_parity: devices the slicer explicitly disconnected; suppresses
-    // automatic LAN reconnect. Guarded by mu_.
+    // stock_parity app-cert provisioning state: inflight is set when
+    // security.app_cert_list is published (or app_cert_install is awaiting its
+    // reply) and cleared on SUCCESS / refusal / publish failure; lan_report_seen_
+    // records that a LAN report arrived for the current session.
+    // explicit_disconnect_devs_ suppresses automatic LAN reconnect after the
+    // slicer called disconnect_printer(). All guarded by mu_.
+    std::set<std::string> app_cert_provision_inflight_;
+    // stock_parity reply correlation and retry scheduling, guarded by mu_.
+    // app_cert_list_seq_ / app_cert_install_seq_ hold the sequence_id of the
+    // frame currently awaiting a reply; app_cert_install_deadline_ bounds the
+    // stock plugin's reply window; app_cert_retry_at_ schedules the next
+    // list+install pair while provisioning has not latched a SUCCESS.
+    std::unordered_map<std::string, std::string> app_cert_list_seq_;
+    std::unordered_map<std::string, std::string> app_cert_install_seq_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        app_cert_install_deadline_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        app_cert_retry_at_;
+    // stock_parity: devices that have sent a LAN report this session.
+    std::set<std::string> lan_report_seen_;
     std::set<std::string> explicit_disconnect_devs_;
     // Signalled when a dev_id is inserted into app_cert_install_sent_ (i.e. the
     // printer acknowledged security.app_cert_install). wait_for_app_cert()
