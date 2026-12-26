@@ -109,4 +109,10 @@ struct ProjectFileOpts {
 std::string build_project_file_json(const BBL::PrintParams& p,
                                     const ProjectFileOpts&  opts);
 
+#ifdef OBN_TESTING
+// Test-only hook: override the printer FTPS port used by ftp_upload()
+// (0 restores the production 990/21 choice).
+void test_set_ftp_port_override(int port);
+#endif
+
 } // namespace obn::print_job

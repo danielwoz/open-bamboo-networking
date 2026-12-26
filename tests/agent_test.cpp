@@ -8,6 +8,7 @@
 #include "obn/config.hpp"
 #include "obn/json_lite.hpp"
 #include "obn/lan_tls.hpp"
+#include "obn/print_params_ftp_prefs.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -652,6 +653,113 @@ static void test_cloud_subscribe_failure_callback_follows_registration()
 }
 
 #if !defined(_WIN32)
+static void test_print_params_ftp_pref_round_trip()
+{
+    obn::print_params_set_use_ssl_for_ftp(false);
+    CHECK(obn::print_params_get_use_ssl_for_ftp() == false);
+    obn::print_params_set_use_ssl_for_ftp(true);
+    CHECK(obn::print_params_get_use_ssl_for_ftp() == true);
+}
+
+
+#if !defined(_WIN32)
+static void test_lan_sdcard_print_with_mqtt_broker()
+{
+    lanmock::MqttBrokerMock mqtt;
+    CHECK(mqtt.port() > 0);
+    if (mqtt.port() <= 0) return;
+    obn::LanSession::test_set_port_override(mqtt.port());
+    std::filesystem::path dir = std::filesystem::temp_directory_path() /
+        ("obn-agent-lan-" + std::to_string(
+            static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count())));
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream cf(dir / "obn.conf");
+        cf << "log_level = error\n"
+           << "log_stderr = 0\n"
+           << "lan_tls_skip_verify = 1\n"
+           << "stock_parity = 0\n"
+           << "mqtt_keep_connection = 0\n"
+           << "block_cloud = 0\n";
+    }
+    obn::Agent a(dir.string());
+    a.set_config_dir(dir.string());
+    int connect_cb = 0;
+    std::string connect_msg;
+    a.set_on_local_connect_fn([&](int, std::string, std::string msg) {
+        ++connect_cb;
+        connect_msg = std::move(msg);
+    });
+    int rc = a.connect_printer("LANDEV", "127.0.0.1", "bblp", "access", false);
+    CHECK(rc == BAMBU_NETWORK_SUCCESS);
+    bool subscribed = false;
+    for (int i = 0; i < 150 && !subscribed; ++i) {
+        auto subs = mqtt.subscriptions();
+        for (const auto& t : subs)
+            if (t == "device/LANDEV/report") subscribed = true;
+        if (!subscribed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(subscribed);
+    CHECK(connect_cb >= 1);
+    CHECK(mqtt.got_connect());
+
+    BBL::PrintParams p{};
+    p.dev_id = "LANDEV";
+    p.dst_file = "/sdcard/JOB.gcode.3mf";
+    p.project_name = "Job";
+    p.plate_index = 1;
+    p.use_ssl_for_ftp = false;
+    p.connection_type = "lan";
+    p.comments = "";
+
+    // Cancelled before publish.
+    CHECK(a.run_sdcard_print_job(p, nullptr, [] { return true; }) ==
+          BAMBU_NETWORK_ERR_CANCELED);
+    CHECK(mqtt.pubs().empty());
+
+    // Successful publish reaches device/<id>/request as project_file.
+    CHECK(a.run_sdcard_print_job(p, nullptr, nullptr) == 0);
+    bool found = false;
+    for (int i = 0; i < 100 && !found; ++i) {
+        for (const auto& pub : mqtt.pubs()) {
+            if (pub.topic != "device/LANDEV/request") continue;
+            auto v = obn::json::parse(pub.payload);
+            if (v && v->find("print.command").as_string() == "project_file")
+                found = true;
+        }
+        if (!found)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(found);
+
+    // Missing dev_id/dst_file are rejected before any publish.
+    {
+        BBL::PrintParams bad = p;
+        bad.dev_id.clear();
+        CHECK(a.run_sdcard_print_job(bad, nullptr, nullptr) ==
+              BAMBU_NETWORK_ERR_CONNECTION_TO_PRINTER_FAILED);
+        bad = p;
+        bad.dst_file.clear();
+        CHECK(a.run_sdcard_print_job(bad, nullptr, nullptr) ==
+              BAMBU_NETWORK_ERR_FILE_NOT_EXIST);
+    }
+
+    // After disconnect there is no LAN session to publish on.
+    a.disconnect_printer();
+    const std::size_t pubs_before = mqtt.pubs().size();
+    CHECK(a.run_sdcard_print_job(p, nullptr, nullptr) ==
+          BAMBU_NETWORK_ERR_PRINT_LP_PUBLISH_MSG_FAILED);
+    CHECK(mqtt.pubs().size() == pubs_before);
+
+    obn::LanSession::test_set_port_override(0);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+#endif
+
 // Counts accepted TCP connections on an ephemeral loopback port.
 // Accepts TCP connections and holds them open until released, so a caller
 // blocked in a TLS handshake can be kept in flight while another thread acts.
@@ -1081,7 +1189,10 @@ int main()
     test_cloud_subscribe_failure_callback_follows_registration();
     test_full_push_status_report_predicate();
 
+    test_print_params_ftp_pref_round_trip();
+
 #if !defined(_WIN32)
+    test_lan_sdcard_print_with_mqtt_broker();
     test_stock_parity_verified_lan_captures_missing_pin();
     test_stock_parity_cached_pin_skips_snapshot();
     test_explicit_disconnect_latch_blocks_autostart_reopen();
