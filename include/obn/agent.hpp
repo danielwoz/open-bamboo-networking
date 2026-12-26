@@ -392,6 +392,8 @@ public:
         { return make_cloud_message_callback(); }
     BBL::GetSubscribeFailureFn test_cloud_subscribe_failure_callback()
         { return make_cloud_subscribe_failure_callback(); }
+    // Expose the stock cloud app-cert trigger predicate.
+    static bool test_is_full_push_status_report(const std::string& json);
     // Test-only override for the port used by the pre-MQTT peer-cert snapshot
     // handshake. 0 restores the production port (8883).
     static void test_set_cert_snapshot_port_override(int port);
@@ -692,6 +694,13 @@ private:
     // disconnect_cloud drains this set to release the RSA pubkeys learned
     // while it lasted. Cleared on disconnect/resubscribe.
     std::set<std::string> cloud_connected_devs_;
+
+    // Devices for which a full push_status snapshot (msg 0) has arrived on
+    // the current cloud session. Stock-parity app-cert provisioning accepts
+    // this only, never a differential (msg 1) or empty report, including when
+    // Studio calls install_device_cert() on its refresh timer. Cleared
+    // alongside cloud_connected_devs_.
+    std::set<std::string> cloud_full_status_devs_;
 
     // Devices for which the one-shot on_printer_connected("tunnel/<id>")
     // notification was actually delivered. Kept apart from

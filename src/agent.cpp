@@ -79,6 +79,20 @@ std::string trim_ip_string(std::string s)
 
 std::string now_seq_id() { return next_mqtt_seq_id(); }
 
+// Stock cloud app-cert provisioning starts only after a full status snapshot
+// (print.push_status with msg 0); differential updates (msg 1) and empty
+// reports do not trigger it.
+bool is_full_push_status_report(const std::string& json)
+{
+    if (json.find("push_status") == std::string::npos) return false;
+    auto root = obn::json::parse(json);
+    if (!root) return false;
+    const auto& pr = root->find("print");
+    if (!pr.is_object()) return false;
+    if (pr.find("command").as_string() != "push_status") return false;
+    return pr.find("msg").is_number() && pr.find("msg").as_int(-1) == 0;
+}
+
 // "rtsps://10.0.0.5/streaming/live/1" -> "10.0.0.5"; "" unless the host is IPv4.
 std::string ipv4_host_of_url(const std::string& url)
 {
@@ -1656,8 +1670,10 @@ void Agent::maybe_install_app_cert(const std::string& dev_id)
             if (it != app_cert_install_cooldown_.end() &&
                 std::chrono::steady_clock::now() < it->second)
                 return;
-            // Stock provisions when the first LAN report arrives.
-            if (!lan_report_seen_.count(dev_id))
+            // Stock provisions on the triggering report over whichever
+            // transport is active: LAN report or cloud full snapshot.
+            if (!lan_report_seen_.count(dev_id) &&
+                !cloud_full_status_devs_.count(dev_id))
                 return;
         }
         if (!app_cert_provision_transport_ready(dev_id)) return;
@@ -1697,7 +1713,8 @@ void Agent::start_app_cert_provision(const std::string& dev_id)
         if (it != app_cert_install_cooldown_.end() &&
             std::chrono::steady_clock::now() < it->second)
             return;
-        if (!lan_report_seen_.count(dev_id))
+        if (!lan_report_seen_.count(dev_id) &&
+            !cloud_full_status_devs_.count(dev_id))
             return;
         app_cert_provision_inflight_.insert(dev_id);
     }
@@ -1760,7 +1777,8 @@ void Agent::cert_provision_retry_tick()
         bool seen = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            seen = lan_report_seen_.count(dev) != 0;
+            seen = lan_report_seen_.count(dev) != 0 ||
+                   cloud_full_status_devs_.count(dev) != 0;
         }
         if (!seen) continue;
         if (!app_cert_provision_transport_ready(dev)) continue;
@@ -3265,9 +3283,22 @@ std::map<std::string, std::string> Agent::cloud_api_http_headers() const
 
 bool Agent::app_cert_provision_transport_ready(const std::string& dev_id) const
 {
-    std::lock_guard<std::mutex> lk(mu_);
-    return lan_session_ && lan_session_->dev_id() == dev_id &&
-           lan_session_->is_connected();
+    std::shared_ptr<CloudSession> cloud;
+    bool lan_ready = false;
+    bool cloud_seen = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        lan_ready = lan_session_ && lan_session_->dev_id() == dev_id &&
+                    lan_session_->is_connected();
+        cloud = cloud_session_;
+        // Only a full cloud snapshot authorises stock-parity provisioning;
+        // cloud_connected_devs_ is populated by differential and empty
+        // reports too and must not satisfy this transport check.
+        cloud_seen = cloud_connected_devs_.count(dev_id) != 0 &&
+                     cloud_full_status_devs_.count(dev_id) != 0;
+    }
+    const bool cloud_ready = cloud && cloud_seen && cloud->is_connected();
+    return lan_ready || cloud_ready;
 }
 
 std::string Agent::cloud_user_id() const
@@ -3419,6 +3450,11 @@ void Agent::clear_session()
 // --------------------------------------------------------------------------
 
 #ifdef OBN_TESTING
+bool Agent::test_is_full_push_status_report(const std::string& json)
+{
+    return is_full_push_status_report(json);
+}
+
 void Agent::test_set_cert_snapshot_port_override(int port)
 {
     s_test_cert_snapshot_port.store(port, std::memory_order_relaxed);
@@ -3443,11 +3479,19 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
             return;
         }
 
-        // Mirror Bambu's plugin: the FIRST cloud report we receive
-        // for a device kicks off an on_printer_connected("tunnel/<id>")
-        // notification so Studio moves the device from "subscribing"
-        // to "online" in its UI. App-cert provisioning is Studio-driven
-        // via bambu_network_install_device_cert (not eager on report).
+        // Stock parity: security.app_cert_list / app_cert_install replies are
+        // internal trust-store traffic; do not forward them to the slicer
+        // (same as the LAN callback's stock_parity filter).
+        const bool stock_parity = config::current().stock_parity;
+        if (stock_parity &&
+            json.find("\"security\"") != std::string::npos &&
+            json.find("app_cert") != std::string::npos) {
+            return;
+        }
+
+        // App-cert provisioning is Studio-driven via
+        // bambu_network_install_device_cert in the default mode and starts
+        // from the first full push_status snapshot (msg 0) in stock_parity.
         //
         // Both slicers answer that notification with pushall
         // (GUI_App::init_networking_callbacks -> command_request_push_all),
@@ -3459,18 +3503,24 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
         // the whole session. For the same reason the notification latch is
         // separate from the seen-this-session set — a report that arrives
         // before the callback exists must not swallow the notification.
+        const bool full_status = stock_parity && is_full_push_status_report(json);
         bool                      first_report = false;
         bool                      notify       = false;
         BBL::OnPrinterConnectedFn printer_connected_cb;
         BBL::QueueOnMainFn        q;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            first_report         = cloud_connected_devs_.insert(dev_id).second;
+            first_report = cloud_connected_devs_.insert(dev_id).second;
+            if (full_status) cloud_full_status_devs_.insert(dev_id);
             printer_connected_cb = on_printer_connected_;
             q                    = queue_on_main_;
             if (printer_connected_cb)
                 notify = cloud_notified_devs_.insert(dev_id).second;
         }
+        // Stock over a cloud session starts app-cert provisioning only after a
+        // full push_status snapshot (msg 0), not differential (msg 1) or empty
+        // reports. Start security.app_cert_list then; its reply drives install.
+        if (full_status) start_app_cert_provision(dev_id);
         if (notify) {
             auto invoke = [printer_connected_cb, dev_id]() {
                 printer_connected_cb("tunnel/" + dev_id);
