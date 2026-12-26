@@ -101,9 +101,12 @@ prefer_lan_over_tutk = 0
 # session, right after its report subscription goes live.  Without it the
 # device panel stays empty (no AMS trays, no temperatures) until the
 # printer volunteers telemetry on its own, because the slicer only asks
-# for a snapshot after it has already seen one report.  Stock plugins send
-# the same request.  Set to 0 if you would rather keep the cloud session
-# completely silent.
+# for a snapshot after it has already seen one report.  This is OBN's
+# default-mode bootstrap; the stock plugin does not send an autonomous
+# pushall on connect or subscribe (it reports the device online from the
+# report subscription SUBACK instead), so stock_parity = 1 ignores this
+# option and leaves the request to the slicer.  Set to 0 if you would
+# rather keep the cloud session completely silent.
 
 cloud_pushall_on_connect = 1
 
@@ -117,6 +120,29 @@ cloud_pushall_on_connect = 1
 # MQTT session slots (A1 Mini, P1S, etc.).
 
 mqtt_keep_connection = 1
+
+
+# --- Stock-plugin parity ---------------------------------------------
+#
+# Match the stock plugin's externally visible LAN and cloud MQTT setup
+# where known:
+# - LAN: capture the printer's leaf certificate before the first verified
+#   MQTT connect when no cached pin exists (an existing pin skips that
+#   handshake), install the app certificate in the stock order
+#   (security.app_cert_list first, then security.app_cert_install after its
+#   reply, starting when the first LAN report arrives), do not forward raw
+#   security replies to the slicer, close the LAN session immediately when
+#   the slicer disconnects it, and do not reopen it after an explicit
+#   disconnect.
+# - Cloud MQTT: do not send an autonomous pushall kickstart, start app-cert
+#   provisioning only from a full push_status snapshot (msg 0) (an earlier
+#   install_device_cert call or differential/empty report does not start it),
+#   use the stock slicer client id and user-channel subscription, publish
+#   security frames at QoS 1 with stock sequence ids and key order, and fire
+#   on_printer_connected with the raw device id when the device report
+#   subscription is accepted (SUBACK), before any report arrives.
+# Off by default; obn.conf overrides the build default.
+stock_parity = @_obn_stock_parity_default@
 
 
 # --- MQTT push_status patches ---------------------------------------
