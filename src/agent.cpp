@@ -98,6 +98,10 @@ std::string ipv4_from_le_int(std::int64_t v)
 
 static std::atomic<Agent*> s_active_agent{nullptr};
 
+#ifdef OBN_TESTING
+static std::atomic<int> s_test_cert_snapshot_port{0};
+#endif
+
 Agent* Agent::active_instance() noexcept
 {
     return s_active_agent.load(std::memory_order_acquire);
@@ -209,14 +213,23 @@ int Agent::connect_printer(std::string dev_id,
                            std::string dev_ip,
                            std::string username,
                            std::string password,
-                           bool        use_ssl)
+                           bool        use_ssl,
+                           bool        explicit_connect)
 {
     // Before the keep-connection fast path below: the slicers also call this
     // for a printer we are already connected to, and on Orca that is the call
     // that has to restore a selection its refresh timer just cleared (#78).
     adopt_lan_selection(dev_id);
 
-    if (obn::config::current().mqtt_keep_connection) {
+    const bool stock_parity = obn::config::current().stock_parity;
+    if (stock_parity && explicit_connect) {
+        std::lock_guard<std::mutex> lk(mu_);
+        explicit_disconnect_devs_.erase(dev_id);
+    }
+
+    // stock_parity leaves keep-connection off so the session closes when the
+    // slicer disconnects it, as the stock plugin does.
+    if (obn::config::current().mqtt_keep_connection && !stock_parity) {
         cancel_deferred_disconnect();
         std::string reuse_dev_id;
         {
@@ -274,9 +287,21 @@ int Agent::connect_printer(std::string dev_id,
             std::error_code ec;
             bool have_peer = std::filesystem::is_regular_file(peer, ec);
             if (use_ssl && obn::lan_tls::verify_enabled() && !have_peer) {
+                // Capture the leaf once before the LAN MQTT connection when no
+                // cached pin exists, so printers whose issuer is absent from
+                // printer.cer can still pass chain verification. An existing
+                // pin skips this extra handshake.
                 OBN_INFO("connect_printer: snapshot device cert before LAN MQTT");
+                int snapshot_port = 8883;
+#ifdef OBN_TESTING
+                {
+                    const int override_port =
+                        s_test_cert_snapshot_port.load(std::memory_order_relaxed);
+                    if (override_port > 0) snapshot_port = override_port;
+                }
+#endif
                 if (cert_store::capture_peer_cert_pem(
-                        dev_ip, 8883, /*timeout_ms=*/3000, peer, dev_id)) {
+                        dev_ip, snapshot_port, /*timeout_ms=*/3000, peer, dev_id)) {
                     have_peer = std::filesystem::is_regular_file(peer, ec);
                     if (have_peer) {
                         std::lock_guard<std::mutex> lk(mu_);
@@ -335,11 +360,50 @@ int Agent::connect_printer(std::string dev_id,
     return rc;
 }
 
+bool Agent::teardown_lan_session_for(const std::string& only_dev_id)
+{
+    const bool stock_parity = obn::config::current().stock_parity;
+    std::shared_ptr<LanSession> session;
+    std::string disconnected_dev;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!lan_session_) {
+            if (stock_parity) {
+                for (const auto& d : lan_autostart_inflight_)
+                    explicit_disconnect_devs_.insert(d);
+            }
+            return false;
+        }
+        if (!only_dev_id.empty() && lan_session_->dev_id() != only_dev_id)
+            return false;
+        session = std::move(lan_session_);
+        disconnected_dev = session->dev_id();
+        if (stock_parity) {
+            // Record the explicit disconnect before tearing the session down,
+            // including pending automatic opens, so an autostart worker racing
+            // this teardown cannot adopt a session the slicer has closed.
+            explicit_disconnect_devs_.insert(disconnected_dev);
+            for (const auto& d : lan_autostart_inflight_)
+                explicit_disconnect_devs_.insert(d);
+        }
+    }
+    session->disconnect();
+    // Release the cached RSA pubkey; it is re-learned on reconnect.
+    cert_store::forget_printer(disconnected_dev);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        app_cert_install_sent_.erase(disconnected_dev);
+        app_cert_install_cooldown_.erase(disconnected_dev);
+    }
+    return true;
+}
+
 int Agent::disconnect_printer()
 {
     print_params_set_use_ssl_for_ftp(true);
 
-    if (obn::config::current().mqtt_keep_connection) {
+    const bool stock_parity = obn::config::current().stock_parity;
+    if (obn::config::current().mqtt_keep_connection && !stock_parity) {
         bool have_session = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -353,19 +417,7 @@ int Agent::disconnect_printer()
         }
     }
 
-    std::shared_ptr<LanSession> session;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        session = std::move(lan_session_);
-    }
-    if (session) {
-        session->disconnect();
-        // Release the cached RSA pubkey; it is re-learned on reconnect.
-        cert_store::forget_printer(session->dev_id());
-        std::lock_guard<std::mutex> lk(mu_);
-        app_cert_install_sent_.erase(session->dev_id());
-        app_cert_install_cooldown_.erase(session->dev_id());
-    }
+    (void)teardown_lan_session_for({});
     return BAMBU_NETWORK_SUCCESS;
 }
 
@@ -416,6 +468,12 @@ bool Agent::ensure_lan_session(const std::string& dev_id,
                          ? "nobody" : user_selected_machine_.c_str());
             return false;
         }
+        if (obn::config::current().stock_parity &&
+            explicit_disconnect_devs_.count(dev_id)) {
+            OBN_INFO("ensure_lan_session: dev=%s was explicitly disconnected; "
+                     "not reopening", dev_id.c_str());
+            return false;
+        }
     }
 
     // connect_printer() tears down any session to a different printer,
@@ -423,11 +481,31 @@ bool Agent::ensure_lan_session(const std::string& dev_id,
     // reuse, and stores the resulting session in lan_session_.
     OBN_INFO("ensure_lan_session: opening LAN MQTT to dev=%s ip=%s",
              dev_id.c_str(), ip.c_str());
-    int rc = connect_printer(dev_id, ip, "bblp", code, /*use_ssl=*/true);
+    int rc = connect_printer(dev_id, ip, "bblp", code, /*use_ssl=*/true,
+                             /*explicit_connect=*/!only_if_still_selected);
     if (rc != BAMBU_NETWORK_SUCCESS) {
         OBN_WARN("ensure_lan_session: connect_printer(dev=%s) rc=%d",
                  dev_id.c_str(), rc);
         return false;
+    }
+
+    if (only_if_still_selected && obn::config::current().stock_parity) {
+        // disconnect_printer() may have landed while connect_printer() was
+        // blocking (cert snapshot / TLS handshake). Tear down the new session
+        // rather than letting autostart resurrect a closed printer.
+        bool disconnected_during_connect = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            disconnected_during_connect =
+                explicit_disconnect_devs_.count(dev_id) != 0;
+        }
+        if (disconnected_during_connect) {
+            OBN_INFO("ensure_lan_session: dev=%s was explicitly disconnected "
+                     "during connect; tearing down the new session",
+                     dev_id.c_str());
+            teardown_lan_session_for(dev_id);
+            return false;
+        }
     }
 
     // connect_printer returns as soon as the MQTT loop is started; the CONNACK
@@ -460,6 +538,12 @@ void Agent::autostart_lan_if_selected(const std::string& dev_id)
         if (lan_session_ && lan_session_->dev_id() == dev_id &&
             lan_session_->is_connected())
             return;
+        if (obn::config::current().stock_parity) {
+            // The stock plugin does not reopen a session the slicer closed,
+            // and does not replace a pending handshake with a second one.
+            if (explicit_disconnect_devs_.count(dev_id)) return;
+            if (lan_session_ && lan_session_->dev_id() == dev_id) return;
+        }
         auto ipit = lan_ip_by_dev_.find(dev_id);
         auto cdit = lan_access_code_by_dev_.find(dev_id);
         if (ipit == lan_ip_by_dev_.end() || cdit == lan_access_code_by_dev_.end())
@@ -3042,6 +3126,13 @@ void Agent::clear_session()
 // --------------------------------------------------------------------------
 // Cloud MQTT plumbing.
 // --------------------------------------------------------------------------
+
+#ifdef OBN_TESTING
+void Agent::test_set_cert_snapshot_port_override(int port)
+{
+    s_test_cert_snapshot_port.store(port, std::memory_order_relaxed);
+}
+#endif
 
 BBL::OnMessageFn Agent::make_cloud_message_callback()
 {

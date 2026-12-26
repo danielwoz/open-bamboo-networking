@@ -62,6 +62,12 @@ public:
     bool               use_ssl()  const { return use_ssl_; }
     bool               is_connected() const;
 
+#ifdef OBN_TESTING
+    // Test-only override for the LAN MQTT port (plain 1883 / TLS 8883).
+    // 0 restores the production port choice.
+    static void test_set_port_override(int port);
+#endif
+
 private:
     std::string report_topic_() const;
     std::string request_topic_() const;
@@ -133,11 +139,15 @@ public:
     // -----------------------------
     // LAN printer session (one at a time).
     // -----------------------------
+    // `explicit_connect` defaults to true for slicer-initiated connects, which
+    // also clear any explicit-disconnect latch for the device. Automatic reopen
+    // paths pass false so a disconnect racing the handshake is not erased.
     int  connect_printer(std::string dev_id,
                          std::string dev_ip,
                          std::string username,
                          std::string password,
-                         bool        use_ssl);
+                         bool        use_ssl,
+                         bool        explicit_connect = true);
     int  disconnect_printer();
     // LAN-only publish (used by the ABI send_message_to_printer entry point).
     int  send_message_to_printer(const std::string& dev_id,
@@ -369,6 +379,9 @@ public:
         { return make_cloud_message_callback(); }
     BBL::GetSubscribeFailureFn test_cloud_subscribe_failure_callback()
         { return make_cloud_subscribe_failure_callback(); }
+    // Test-only override for the port used by the pre-MQTT peer-cert snapshot
+    // handshake. 0 restores the production port (8883).
+    static void test_set_cert_snapshot_port_override(int port);
 #endif
     int  disconnect_cloud();
     bool cloud_connected() const;
@@ -479,6 +492,11 @@ public:
     std::string cloud_user_id() const;
 
 private:
+    // Tears down the active LAN session (only when `only_dev_id` is empty or
+    // matches its device), latches explicit disconnects and clears the
+    // device's app-cert provisioning state. Returns true when a session was
+    // torn down. Caller must not hold mu_.
+    bool teardown_lan_session_for(const std::string& only_dev_id);
     BBL::OnMessageFn           make_cloud_message_callback();
     BBL::GetSubscribeFailureFn make_cloud_subscribe_failure_callback();
 
@@ -689,6 +707,9 @@ private:
     // this MQTT session. Set in harvest_security_report, not at publish.
     // Cleared on LAN disconnect so Studio can re-provision. Guarded by mu_.
     std::set<std::string> app_cert_install_sent_;
+    // stock_parity: devices the slicer explicitly disconnected; suppresses
+    // automatic LAN reconnect. Guarded by mu_.
+    std::set<std::string> explicit_disconnect_devs_;
     // Signalled when a dev_id is inserted into app_cert_install_sent_ (i.e. the
     // printer acknowledged security.app_cert_install). wait_for_app_cert()
     // waits on this instead of polling. Waits on mu_.

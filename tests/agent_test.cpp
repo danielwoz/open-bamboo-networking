@@ -4,13 +4,25 @@
 
 #include "obn/agent.hpp"
 #include "obn/bambu_networking.hpp"
+#include "obn/cert_store.hpp"
+#include "obn/config.hpp"
 #include "obn/json_lite.hpp"
+#include "obn/lan_tls.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#  include "lan_mocks.hpp"
+#endif
 
 static int fail_count = 0;
 
@@ -639,12 +651,384 @@ static void test_cloud_subscribe_failure_callback_follows_registration()
     a.set_queue_on_main_fn(nullptr);
 }
 
+#if !defined(_WIN32)
+// Counts accepted TCP connections on an ephemeral loopback port.
+// Accepts TCP connections and holds them open until released, so a caller
+// blocked in a TLS handshake can be kept in flight while another thread acts.
+class TcpHoldListener {
+public:
+    TcpHoldListener()
+    {
+        fd_ = lanmock::make_listener(port_);
+        if (fd_ >= 0) {
+            th_ = std::thread([this] {
+                while (!stop_.load(std::memory_order_acquire)) {
+                    int c = ::accept(fd_, nullptr, nullptr);
+                    if (c < 0) break;
+                    std::lock_guard<std::mutex> lk(mu_);
+                    fds_.push_back(c);
+                    count_.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+    }
+    ~TcpHoldListener()
+    {
+        release();
+        stop_.store(true, std::memory_order_release);
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+        if (th_.joinable()) th_.join();
+        if (fd_ >= 0) ::close(fd_);
+    }
+    void release()
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int c : fds_) {
+            ::shutdown(c, SHUT_RDWR);
+            ::close(c);
+        }
+        fds_.clear();
+    }
+    int port() const { return port_; }
+    int count() const { return count_.load(std::memory_order_relaxed); }
+
+private:
+    int port_ = 0;
+    int fd_ = -1;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> count_{0};
+    std::mutex mu_;
+    std::vector<int> fds_;
+    std::thread th_;
+};
+
+class TcpAcceptCounter {
+public:
+    TcpAcceptCounter()
+    {
+        fd_ = lanmock::make_listener(port_);
+        if (fd_ >= 0) {
+            th_ = std::thread([this] {
+                while (!stop_.load(std::memory_order_acquire)) {
+                    int c = ::accept(fd_, nullptr, nullptr);
+                    if (c < 0) break;
+                    count_.fetch_add(1, std::memory_order_relaxed);
+                    ::close(c);
+                }
+            });
+        }
+    }
+    ~TcpAcceptCounter()
+    {
+        stop_.store(true, std::memory_order_release);
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+        if (th_.joinable()) th_.join();
+        if (fd_ >= 0) ::close(fd_);
+    }
+    int port() const { return port_; }
+    int count() const { return count_.load(std::memory_order_relaxed); }
+
+private:
+    int port_ = 0;
+    int fd_ = -1;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> count_{0};
+    std::thread th_;
+};
+
+static void write_broker_files(const std::filesystem::path& dir,
+                               const std::string& cert_pem,
+                               const std::string& key_pem,
+                               std::string& cert_path,
+                               std::string& key_path)
+{
+    cert_path = (dir / "broker.crt").string();
+    key_path  = (dir / "broker.key").string();
+    std::ofstream(cert_path) << cert_pem;
+    std::ofstream(key_path) << key_pem;
+}
+
+static void write_unrelated_printer_bundle(const std::filesystem::path& dir)
+{
+    const std::filesystem::path cert_dir = dir / "resources_cert";
+    std::filesystem::create_directories(cert_dir);
+    std::string unrelated_ca, unrelated_key;
+    CHECK(lanmock::make_self_signed(unrelated_ca, unrelated_key, "unrelated-ca"));
+    std::ofstream(cert_dir / "printer.cer") << unrelated_ca;
+}
+
+// With stock_parity=1 and verified LAN TLS, a fresh printer with no cached pin
+// must still snapshot the leaf before LAN MQTT: its issuer is absent from
+// printer.cer, so the captured peer cert is what lets chain verification pass.
+static void test_stock_parity_verified_lan_captures_missing_pin()
+{
+    const std::filesystem::path dir = fresh_config_dir("lan_tls_pin");
+    {
+        std::ofstream cf(dir / "obn.conf");
+        cf << "log_level = error\n"
+           << "log_stderr = 0\n"
+           << "lan_tls_skip_verify = 0\n"
+           << "stock_parity = 1\n"
+           << "mqtt_keep_connection = 0\n"
+           << "block_cloud = 1\n";
+    }
+    write_unrelated_printer_bundle(dir);
+
+    const std::string dev_id = "TESTDEV0101";
+    std::string broker_cert, broker_key;
+    CHECK(lanmock::make_self_signed(broker_cert, broker_key, dev_id));
+    std::string broker_cert_path, broker_key_path;
+    write_broker_files(dir, broker_cert, broker_key,
+                       broker_cert_path, broker_key_path);
+
+    lanmock::TlsBrokerMock broker(broker_cert_path, broker_key_path, /*connack_rc=*/0);
+    CHECK(broker.port() > 0);
+    if (broker.port() <= 0) return;
+
+    obn::Agent::test_set_cert_snapshot_port_override(broker.port());
+    obn::LanSession::test_set_port_override(broker.port());
+    obn::lan_tls::registry_set_peer_cert("127.0.0.1", "");
+    obn::Agent a(dir.string());
+    a.set_config_dir(dir.string());
+    a.set_cert_file((dir / "resources_cert").string(), "slicer_base64.cer");
+
+    const int rc = a.connect_printer(dev_id, "127.0.0.1", "bblp", "testcode",
+                                     /*use_ssl=*/true);
+    CHECK(rc == BAMBU_NETWORK_SUCCESS);
+
+    const std::string peer_path =
+        obn::cert_store::device_cert_path(dir.string(), dev_id);
+    CHECK(std::filesystem::is_regular_file(peer_path));
+
+    bool subscribed = false;
+    for (int i = 0; i < 150 && !subscribed; ++i) {
+        for (const auto& t : broker.subscriptions()) {
+            if (t == "device/" + dev_id + "/report") subscribed = true;
+        }
+        if (!subscribed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(subscribed);
+    CHECK(broker.got_connect());
+
+    a.disconnect_printer();
+    obn::Agent::test_set_cert_snapshot_port_override(0);
+    obn::LanSession::test_set_port_override(0);
+    obn::lan_tls::registry_set_peer_cert("127.0.0.1", "");
+    obn::lan_tls::registry_set_ca_file("");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// With a cached peer pin present, connect_printer skips the extra snapshot
+// handshake before opening LAN MQTT.
+static void test_stock_parity_cached_pin_skips_snapshot()
+{
+    const std::filesystem::path dir = fresh_config_dir("lan_tls_pin_cached");
+    {
+        std::ofstream cf(dir / "obn.conf");
+        cf << "log_level = error\n"
+           << "log_stderr = 0\n"
+           << "lan_tls_skip_verify = 0\n"
+           << "stock_parity = 1\n"
+           << "mqtt_keep_connection = 0\n"
+           << "block_cloud = 1\n";
+    }
+    write_unrelated_printer_bundle(dir);
+
+    const std::string dev_id = "TESTDEV0102";
+    std::string broker_cert, broker_key;
+    CHECK(lanmock::make_self_signed(broker_cert, broker_key, dev_id));
+    std::string broker_cert_path, broker_key_path;
+    write_broker_files(dir, broker_cert, broker_key,
+                       broker_cert_path, broker_key_path);
+
+    const std::string peer_path =
+        obn::cert_store::device_cert_path(dir.string(), dev_id);
+    std::filesystem::create_directories(
+        std::filesystem::path(peer_path).parent_path());
+    {
+        std::ofstream out(peer_path);
+        out << broker_cert;
+    }
+
+    lanmock::TlsBrokerMock broker(broker_cert_path, broker_key_path, /*connack_rc=*/0);
+    CHECK(broker.port() > 0);
+    if (broker.port() <= 0) return;
+    TcpAcceptCounter snapshot_probe;
+    CHECK(snapshot_probe.port() > 0);
+
+    // Point the snapshot leg at the counting listener: any pre-MQTT snapshot
+    // attempt is observable as an accepted connection.
+    obn::Agent::test_set_cert_snapshot_port_override(snapshot_probe.port());
+    obn::LanSession::test_set_port_override(broker.port());
+    obn::lan_tls::registry_set_peer_cert("127.0.0.1", "");
+    obn::Agent a(dir.string());
+    a.set_config_dir(dir.string());
+    a.set_cert_file((dir / "resources_cert").string(), "slicer_base64.cer");
+
+    const int rc = a.connect_printer(dev_id, "127.0.0.1", "bblp", "testcode",
+                                     /*use_ssl=*/true);
+    CHECK(rc == BAMBU_NETWORK_SUCCESS);
+
+    bool subscribed = false;
+    for (int i = 0; i < 150 && !subscribed; ++i) {
+        for (const auto& t : broker.subscriptions()) {
+            if (t == "device/" + dev_id + "/report") subscribed = true;
+        }
+        if (!subscribed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(subscribed);
+    CHECK(broker.got_connect());
+    CHECK(snapshot_probe.count() == 0);
+
+    a.disconnect_printer();
+    obn::Agent::test_set_cert_snapshot_port_override(0);
+    obn::LanSession::test_set_port_override(0);
+    obn::lan_tls::registry_set_peer_cert("127.0.0.1", "");
+    obn::lan_tls::registry_set_ca_file("");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// An autostart reopen after an explicit disconnect must stay suppressed, while
+// a direct connect clears the latch and opens the session again.
+static void test_explicit_disconnect_latch_blocks_autostart_reopen()
+{
+    const std::filesystem::path dir = fresh_config_dir("explicit_latch");
+    {
+        std::ofstream cf(dir / "obn.conf");
+        cf << "log_level = error\n"
+           << "log_stderr = 0\n"
+           << "lan_tls_skip_verify = 1\n"
+           << "stock_parity = 1\n"
+           << "mqtt_keep_connection = 0\n"
+           << "block_cloud = 1\n";
+    }
+    lanmock::MqttBrokerMock mqtt;
+    CHECK(mqtt.port() > 0);
+    if (mqtt.port() <= 0) return;
+    obn::LanSession::test_set_port_override(mqtt.port());
+
+    obn::Agent a(dir.string());
+    a.set_config_dir(dir.string());
+    const std::string dev = "LATCHDEV1";
+    a.set_user_selected_machine(dev);
+    CHECK(a.connect_printer(dev, "127.0.0.1", "bblp", "code", /*use_ssl=*/false) == 0);
+    for (int i = 0; i < 150; ++i) {
+        bool subscribed = false;
+        for (const auto& t : mqtt.subscriptions())
+            if (t == "device/LATCHDEV1/report") subscribed = true;
+        if (subscribed) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(mqtt.connect_count() >= 1);
+    a.disconnect_printer();
+    const int connects_after_disconnect = mqtt.connect_count();
+
+    CHECK(!a.ensure_lan_session(dev, "127.0.0.1", "code",
+                                /*only_if_still_selected=*/true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(mqtt.connect_count() == connects_after_disconnect);
+
+    // Direct connect clears the latch and reaches the printer again.
+    CHECK(a.connect_printer(dev, "127.0.0.1", "bblp", "code", /*use_ssl=*/false) == 0);
+    for (int i = 0; i < 150; ++i) {
+        int report_subs = 0;
+        for (const auto& t : mqtt.subscriptions())
+            if (t == "device/LATCHDEV1/report") ++report_subs;
+        if (report_subs >= 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(mqtt.connect_count() > connects_after_disconnect);
+    a.disconnect_printer();
+    obn::LanSession::test_set_port_override(0);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+// disconnect_printer() with no active session must still latch the device of
+// an autostart handshake that is in flight, and the post-connect check must
+// tear down any session that handshake later installs.
+static void test_disconnect_latches_pending_autostart()
+{
+    const std::filesystem::path dir = fresh_config_dir("pending_autostart");
+    {
+        std::ofstream cf(dir / "obn.conf");
+        cf << "log_level = error\n"
+           << "log_stderr = 0\n"
+           << "lan_tls_skip_verify = 0\n"
+           << "stock_parity = 1\n"
+           << "mqtt_keep_connection = 0\n"
+           << "block_cloud = 1\n";
+    }
+    const std::string dev = "AUTOFAIL01";
+    std::string broker_cert, broker_key;
+    CHECK(lanmock::make_self_signed(broker_cert, broker_key, dev));
+    const std::filesystem::path cert_dir = dir / "resources_cert";
+    std::filesystem::create_directories(cert_dir);
+    std::ofstream(cert_dir / "printer.cer") << broker_cert;
+    std::string broker_cert_path, broker_key_path;
+    write_broker_files(dir, broker_cert, broker_key,
+                       broker_cert_path, broker_key_path);
+
+    lanmock::TlsBrokerMock broker(broker_cert_path, broker_key_path, /*connack_rc=*/0);
+    CHECK(broker.port() > 0);
+    if (broker.port() <= 0) return;
+    TcpHoldListener hold;
+    CHECK(hold.port() > 0);
+    if (hold.port() <= 0) return;
+
+    // The autostart handshake blocks in the peer-cert snapshot against the
+    // holding listener while the broker carries the LAN MQTT port.
+    obn::Agent::test_set_cert_snapshot_port_override(hold.port());
+    obn::LanSession::test_set_port_override(broker.port());
+    obn::Agent a(dir.string());
+    a.set_config_dir(dir.string());
+    a.set_cert_file(cert_dir.string(), "slicer_base64.cer");
+    a.set_user_selected_machine(dev);
+    a.note_device_lan_ip(dev, "127.0.0.1");
+    a.note_device_access_code(dev, "code");
+
+    for (int i = 0; i < 100 && hold.count() < 1; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(hold.count() >= 1);
+
+    // No LAN session exists yet; the explicit disconnect latches the pending
+    // automatic open.
+    a.disconnect_printer();
+    CHECK(!a.ensure_lan_session(dev, "127.0.0.1", "code",
+                                /*only_if_still_selected=*/true));
+
+    // Let the blocked snapshot fail so the worker reaches connect_printer's
+    // post-connect check; the latched device must not keep a session.
+    hold.release();
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    CHECK(!a.ensure_lan_session(dev, "127.0.0.1", "code",
+                                /*only_if_still_selected=*/true));
+
+    a.disconnect_printer();
+    obn::Agent::test_set_cert_snapshot_port_override(0);
+    obn::LanSession::test_set_port_override(0);
+    obn::lan_tls::registry_set_peer_cert("127.0.0.1", "");
+    obn::lan_tls::registry_set_ca_file("");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
 int main()
 {
+    // Broker/worker threads may write TLS close_notify after the client closes.
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
     // Bind-detect lookup.
     test_lookup_bind_detect_success();
     test_lookup_bind_detect_version_from_dev_version();
@@ -682,6 +1066,13 @@ int main()
     test_cloud_message_callback_registered_after_connect();
     test_cloud_message_callback_replaced_and_cleared();
     test_cloud_subscribe_failure_callback_follows_registration();
+
+#if !defined(_WIN32)
+    test_stock_parity_verified_lan_captures_missing_pin();
+    test_stock_parity_cached_pin_skips_snapshot();
+    test_explicit_disconnect_latch_blocks_autostart_reopen();
+    test_disconnect_latches_pending_autostart();
+#endif
 
     if (fail_count) {
         std::fprintf(stderr, "%d test(s) failed\n", fail_count);
