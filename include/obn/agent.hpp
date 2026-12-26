@@ -392,6 +392,8 @@ public:
         { return make_cloud_message_callback(); }
     BBL::GetSubscribeFailureFn test_cloud_subscribe_failure_callback()
         { return make_cloud_subscribe_failure_callback(); }
+    std::function<void(std::string)> test_cloud_subscribe_ack_callback()
+        { return make_cloud_subscribe_ack_callback(); }
     // Expose the stock cloud app-cert trigger predicate.
     static bool test_is_full_push_status_report(const std::string& json);
     // Test-only override for the port used by the pre-MQTT peer-cert snapshot
@@ -522,6 +524,7 @@ private:
     // torn down. Caller must not hold mu_.
     bool teardown_lan_session_for(const std::string& only_dev_id);
     BBL::OnMessageFn           make_cloud_message_callback();
+    std::function<void(std::string)> make_cloud_subscribe_ack_callback();
     BBL::GetSubscribeFailureFn make_cloud_subscribe_failure_callback();
 
     // Scans an incoming MQTT report frame (LAN or cloud) for a
@@ -708,11 +711,10 @@ private:
     // alongside cloud_connected_devs_.
     std::set<std::string> cloud_full_status_devs_;
 
-    // Devices for which the one-shot on_printer_connected("tunnel/<id>")
-    // notification was actually delivered. Kept apart from
-    // cloud_connected_devs_ so a report arriving before Studio registers the
-    // callback does not consume the notification for the whole session.
-    // Cleared alongside it.
+    // Devices for which the one-shot on_printer_connected notification was
+    // actually delivered. Stock parity delivers it when the broker SUBACKs
+    // device/<id>/report; the default mode keeps delivering it on the first
+    // report. Cleared on unsubscribe/disconnect.
     std::set<std::string> cloud_notified_devs_;
 
     // Devices already asked for a full status snapshot on this cloud session

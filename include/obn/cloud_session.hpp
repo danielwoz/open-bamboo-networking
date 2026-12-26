@@ -40,6 +40,10 @@ public:
                                            std::string msg)>;
     using MessageCb   = std::function<void(std::string dev_id, std::string json)>;
     using SubscribeFailedCb = std::function<void(std::string dev_id)>;
+    // Called after the broker's SUBACK accepts a device/<id>/report subscribe.
+    // Stock 02.09.02.50 fires on_printer_connected at this point, before any
+    // report arrives.
+    using SubscribeAckCb = std::function<void(std::string dev_id)>;
 
     CloudSession();
     ~CloudSession();
@@ -62,7 +66,8 @@ public:
     // reported through the ConnectedCb.
     int start(ConnectedCb on_connected,
               MessageCb   on_message,
-              SubscribeFailedCb on_subscribe_failed = {});
+              SubscribeFailedCb on_subscribe_failed = {},
+              SubscribeAckCb on_subscribe_ack = {});
 
     // Tear the session down. Blocks until the network thread has
     // stopped. Safe to call repeatedly.
@@ -114,6 +119,7 @@ private:
     std::shared_ptr<mqtt::Client> client_;
     ConnectedCb                   on_connected_;
     MessageCb                     on_message_;
+    SubscribeAckCb                on_subscribe_ack_;
     SubscribeFailedCb             on_subscribe_failed_;
 
     std::atomic<bool> connected_{false};

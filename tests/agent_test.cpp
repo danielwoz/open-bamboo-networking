@@ -1139,6 +1139,56 @@ static void test_full_push_status_report_predicate()
         R"({"print":{"command":"push_status","msg":0,"sequence_id":"4"}})"));
 }
 
+static void test_cloud_printer_connected_topic_shape()
+{
+    for (int parity = 0; parity <= 1; ++parity) {
+        const std::filesystem::path dir = fresh_config_dir(
+            parity ? "cloud_connected_stock" : "cloud_connected_default");
+        {
+            std::ofstream out(dir / "obn.conf");
+            out << "log_level = error\n"
+                << "stock_parity = " << parity << "\n";
+        }
+        obn::Agent a(".");
+        a.set_config_dir(dir.string());
+        a.set_queue_on_main_fn([](std::function<void()> fn) { if (fn) fn(); });
+        std::string topic;
+        int calls = 0;
+        a.set_on_printer_connected_fn([&](std::string t) {
+            topic = std::move(t);
+            ++calls;
+        });
+        auto deliver_report = a.test_cloud_message_callback();
+        auto deliver_suback = a.test_cloud_subscribe_ack_callback();
+        if (parity) {
+            // Stock parity fires at device-report SUBACK, before any report,
+            // with the bare dev id, and only once per subscription.
+            deliver_report("CLOUDDEV1", "{}");
+            CHECK(calls == 0);
+            deliver_suback("CLOUDDEV1");
+            CHECK(calls == 1);
+            CHECK(topic == "CLOUDDEV1");
+            deliver_report("CLOUDDEV1", "{}");
+            deliver_suback("CLOUDDEV1");
+            CHECK(calls == 1);
+        } else {
+            // Default mode keeps the report-driven callback and tunnel prefix;
+            // a subscription SUBACK does not trigger it.
+            deliver_suback("CLOUDDEV1");
+            CHECK(calls == 0);
+            deliver_report("CLOUDDEV1", "{}");
+            CHECK(calls == 1);
+            CHECK(topic == "tunnel/CLOUDDEV1");
+            deliver_suback("CLOUDDEV2");
+            CHECK(calls == 1);
+        }
+        a.set_on_printer_connected_fn(nullptr);
+        a.set_queue_on_main_fn(nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -1187,6 +1237,7 @@ int main()
     test_cloud_message_callback_registered_after_connect();
     test_cloud_message_callback_replaced_and_cleared();
     test_cloud_subscribe_failure_callback_follows_registration();
+    test_cloud_printer_connected_topic_shape();
     test_full_push_status_report_predicate();
 
     test_print_params_ftp_pref_round_trip();
