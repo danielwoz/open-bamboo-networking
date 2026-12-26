@@ -1209,6 +1209,26 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     )
     add_test(NAME abi_user COMMAND abi_user_test)
 
+    # FTPS client tests against the in-process FTPS mock: login/command
+    # rejection, upload/download/list/size/cwd, cancellation and finish errors.
+    add_executable(ftps_client_test tests/ftps_client_test.cpp
+        tests/lan_mocks.hpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(ftps_client_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(ftps_client_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(ftps_client_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+    )
+    add_test(NAME ftps_client COMMAND ftps_client_test)
+
     # ft_* File Transfer ABI tests: URL parsing, job lifecycle, stub and
     # unreachable-LAN error paths.
     add_executable(abi_ft_test tests/abi_ft_test.cpp src/abi_ft.cpp
