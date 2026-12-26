@@ -759,6 +759,52 @@ static int test_agent_cloud_suback_connected()
     return 0;
 }
 
+static int test_agent_user_channel()
+{
+    TestDir td;
+    TlsBrokerMock broker(td.cert_path, td.key_path, 0);
+    CHECK(broker.port() > 0);
+    td.load_config(broker.port(), true, /*stock_parity=*/true,
+                   /*cloud_pushall_on_connect=*/false);
+    td.seed_auth("1234567890", "synthetic-token");
+
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    std::mutex cb_mu;
+    int msgs = 0;
+    std::string uid, payload;
+    a.set_on_user_message_fn([&](std::string u, std::string j) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        ++msgs;
+        uid = std::move(u);
+        payload = std::move(j);
+    });
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return broker.got_connack(); }, 5000));
+    CHECK(wait_until([&] {
+        return has_subscription(broker, "user/u_1234567890/request");
+    }, 5000));
+
+    broker.queue_publish("user/u_1234567890/request", R"({"type":"user_msg","msgid":"m1"})");
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        return msgs >= 1;
+    }, 5000));
+    {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        CHECK(msgs == 1);
+        CHECK(uid == "1234567890");
+        CHECK(payload.find("user_msg") != std::string::npos);
+    }
+
+    a.disconnect_cloud();
+    CHECK(wait_until([&] {
+        return has_unsubscription(broker, "user/u_1234567890/request");
+    }, 5000));
+    a.set_on_user_message_fn(nullptr);
+    return 0;
+}
+
 int main()
 {
     std::signal(SIGPIPE, SIG_IGN);
@@ -773,6 +819,7 @@ int main()
         {"disconnect_callback", test_disconnect_callback},
         {"subscriptions_and_publish", test_connected_subscriptions_and_publish},
         {"agent_cloud_suback_connected", test_agent_cloud_suback_connected},
+        {"agent_user_channel", test_agent_user_channel},
         {"agent_stock_parity_cert_provision_trigger",
          test_agent_stock_parity_cert_provision_trigger},
         {"agent_stock_parity_provision_reconnect",

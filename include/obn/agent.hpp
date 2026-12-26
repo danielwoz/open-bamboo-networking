@@ -524,6 +524,7 @@ private:
     // torn down. Caller must not hold mu_.
     bool teardown_lan_session_for(const std::string& only_dev_id);
     BBL::OnMessageFn           make_cloud_message_callback();
+    BBL::OnMessageFn           make_cloud_user_message_callback();
     std::function<void(std::string)> make_cloud_subscribe_ack_callback();
     BBL::GetSubscribeFailureFn make_cloud_subscribe_failure_callback();
 

@@ -68,7 +68,7 @@ Source: [src/abi_callbacks.cpp](src/abi_callbacks.cpp). All entries are thin `st
 | `bambu_network_set_get_country_code_fn` | ✅ | Pulled by the agent whenever a cloud request needs the current region. |
 | `bambu_network_set_on_subscribe_failure_fn` | ✅ | Fired when an MQTT topic subscription is rejected. |
 | `bambu_network_set_on_message_fn` | ✅ | Cloud-side push frames. |
-| `bambu_network_set_on_user_message_fn` | ✅ | Cloud-side user-channel frames. |
+| `bambu_network_set_on_user_message_fn` | ✅ | Cloud-side user-channel frames (`user/u_<uid>/request` when `stock_parity` subscribes it). |
 | `bambu_network_set_on_local_connect_fn` | ✅ | LAN MQTT session state. |
 | `bambu_network_set_on_local_message_fn` | ✅ | LAN-side push frames. |
 | `bambu_network_set_queue_on_main_fn` | ✅ | Used for every wxWidgets-touching callback dispatch. |
