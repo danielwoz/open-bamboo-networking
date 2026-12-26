@@ -143,7 +143,7 @@ Response perform(const Request& req)
         hdrs = curl_slist_append(hdrs, kv.c_str());
     }
     if (!have_accept && !req.no_default_accept) {
-        hdrs = curl_slist_append(hdrs, "Accept: application/json");
+        hdrs = curl_slist_append(hdrs, "accept: application/json");
     }
     const bool method_has_body =
         req.method == Method::POST || req.method == Method::PUT ||
@@ -157,12 +157,14 @@ Response perform(const Request& req)
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER,        errbuf);   // detailed TLS failure reason in resp.error
     curl_easy_setopt(curl, CURLOPT_URL,              req.url.c_str());
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST,    method_verb(req.method));
+    // Stock uses HTTP/1.1; keep header order/casing stable and avoid the
+    // HTTP/2 edge behavior that returned 401 on direct ttcode calls.
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,     CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,   static_cast<long>(req.connect_timeout_s));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,          static_cast<long>(req.timeout_s));
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER,       hdrs);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,   1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS,        10L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING,  "");       // auto gzip/br if libcurl was built with it
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,    on_body);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA,        &resp.body);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION,   on_header);
