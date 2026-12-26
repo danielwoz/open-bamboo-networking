@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -63,10 +64,28 @@ static std::string read_pem_file(const std::string& path)
     return out;
 }
 
+std::mutex  g_app_mu;
+std::string g_app_cert_override;
+std::string g_app_crl_override;
+
+// MQTT cert_id = serial+issuer; HTTP = issuer:serial; leaf_cn = app id.
+struct AppCertIds {
+    std::string mqtt;
+    std::string http;
+    std::string leaf_cn;
+};
+std::mutex    g_ids_mu;
+AppCertIds    g_ids_cache;
+bool          g_ids_ready = false;
+
 } // namespace
 
 std::string slicer_cert_pem()
 {
+    {
+        std::lock_guard<std::mutex> lk(g_app_mu);
+        if (!g_app_cert_override.empty()) return g_app_cert_override;
+    }
     const auto& cfg = obn::config::current().slicer_cert_pem;
     return read_pem_file(cfg.empty() ? obn::config::path_in_dir("slicer_cert.pem")
                                      : cfg);
@@ -74,9 +93,57 @@ std::string slicer_cert_pem()
 
 std::string slicer_crl_pem()
 {
+    {
+        std::lock_guard<std::mutex> lk(g_app_mu);
+        if (!g_app_crl_override.empty()) return g_app_crl_override;
+    }
     const auto& cfg = obn::config::current().slicer_crl_pem;
     return read_pem_file(cfg.empty() ? obn::config::path_in_dir("slicer_crl.pem")
                                      : cfg);
+}
+
+bool apply_app_cert_status(const std::string& cert_pem, const std::string& crl_pem)
+{
+    if (cert_pem.empty() || crl_pem.empty()) return false;
+    // Validate at least the leaf certificate and first CRL before overriding:
+    // a corrupt status body must keep the previous material (stock ignores
+    // malformed /status bodies too).
+    BIO* cbio = ::BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
+    if (!cbio) return false;
+    X509* leaf = ::PEM_read_bio_X509(cbio, nullptr, nullptr, nullptr);
+    ::BIO_free(cbio);
+    if (!leaf) return false;
+    BIO* lbio = ::BIO_new_mem_buf(crl_pem.data(), static_cast<int>(crl_pem.size()));
+    X509_CRL* crl = lbio ? ::PEM_read_bio_X509_CRL(lbio, nullptr, nullptr, nullptr) : nullptr;
+    if (lbio) ::BIO_free(lbio);
+    ::X509_free(leaf);
+    if (!crl) return false;
+    ::X509_CRL_free(crl);
+    {
+        std::lock_guard<std::mutex> lk(g_app_mu);
+        g_app_cert_override = cert_pem;
+        g_app_crl_override  = crl_pem;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_ids_mu);
+        g_ids_ready = false;
+        g_ids_cache = {};
+    }
+    return true;
+}
+
+void clear_app_cert_override()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_app_mu);
+        g_app_cert_override.clear();
+        g_app_crl_override.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_ids_mu);
+        g_ids_ready = false;
+        g_ids_cache = {};
+    }
 }
 
 namespace {
@@ -133,26 +200,37 @@ static std::string leaf_issuer_rfc2253(X509* cert)
     return issuer;
 }
 
-// Parsed once: MQTT cert_id = serial+issuer; HTTP = issuer:serial.
-struct AppCertIds {
-    std::string mqtt;
-    std::string http;
-};
-
-static const AppCertIds& app_cert_ids()
+std::string leaf_subject_cn(X509* cert)
 {
-    static const AppCertIds ids = []() -> AppCertIds {
-        auto cert = load_slicer_leaf_cert();
-        if (!cert) return {};
-        const std::string serial = leaf_serial_hex_lower(cert.get());
-        const std::string issuer = leaf_issuer_rfc2253(cert.get());
-        if (serial.empty() || issuer.empty()) return {};
+    const X509_NAME* name = ::X509_get_subject_name(cert);
+    if (!name) return {};
+    char buf[512] = {0};
+    int n = ::X509_NAME_get_text_by_NID(name, NID_commonName, buf, sizeof(buf));
+    if (n <= 0)
+        n = ::X509_NAME_get_text_by_NID(name, NID_organizationName, buf, sizeof(buf));
+    if (n <= 0) return {};
+    return std::string(buf, static_cast<std::size_t>(n));
+}
+
+static AppCertIds app_cert_ids()
+{
+    std::lock_guard<std::mutex> lk(g_ids_mu);
+    if (!g_ids_ready) {
         AppCertIds out;
-        out.mqtt = serial + issuer;
-        out.http = issuer + ":" + serial;
-        return out;
-    }();
-    return ids;
+        auto cert = load_slicer_leaf_cert();
+        if (cert) {
+            const std::string serial = leaf_serial_hex_lower(cert.get());
+            const std::string issuer = leaf_issuer_rfc2253(cert.get());
+            if (!serial.empty() && !issuer.empty()) {
+                out.mqtt = serial + issuer;
+                out.http = issuer + ":" + serial;
+            }
+            out.leaf_cn = leaf_subject_cn(cert.get());
+        }
+        g_ids_cache = std::move(out);
+        g_ids_ready = true;
+    }
+    return g_ids_cache;
 }
 
 } // namespace
@@ -160,16 +238,21 @@ static const AppCertIds& app_cert_ids()
 // cert_id identifies the slicer's registered signing certificate on Bambu's
 // backend. Derived from the leaf of slicer_cert.pem:
 //   lowercase_hex(serial) + issuer_RFC2253  (no separator).
-const std::string& slicer_cert_id()
+std::string slicer_cert_id()
 {
     return app_cert_ids().mqtt;
 }
 
 // HTTP x-bbl-app-certification-id: issuer_RFC2253 + ":" + serial.lower(),
 // from the same leaf parse as slicer_cert_id().
-const std::string& app_certification_id()
+std::string app_certification_id()
 {
     return app_cert_ids().http;
+}
+
+std::string app_cert_leaf_cn()
+{
+    return app_cert_ids().leaf_cn;
 }
 
 namespace {
@@ -487,7 +570,7 @@ std::string device_security_sign()
 
 bool add_pop_headers(std::map<std::string, std::string>& headers)
 {
-    const std::string& cert_id  = app_certification_id();
+    const std::string  cert_id  = app_certification_id();
     const std::string  sec_sign = device_security_sign();
     if (cert_id.empty() || sec_sign.empty()) return false;
     headers["x-bbl-app-certification-id"] = cert_id;
@@ -660,7 +743,7 @@ bool slicer_app_cert_usable()
 
     if (!logged_cert_id) {
         logged_cert_id = true;
-        const std::string& id = slicer_cert_id();
+        const std::string id = slicer_cert_id();
         if (id.empty())
             OBN_WARN("signing: slicer app certificate loaded but cert_id is empty");
         else
