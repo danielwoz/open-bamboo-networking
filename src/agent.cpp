@@ -115,6 +115,49 @@ std::string ipv4_from_le_int(std::int64_t v)
            std::to_string((v >> 16) & 0xFF) + "." + std::to_string((v >> 24) & 0xFF);
 }
 
+// Clears the stock-parity app-cert provisioning latches for every device except
+// `keep_dev` (the active LAN session device, if any). Caller holds mu_.
+void clear_provision_latches_except(
+    std::set<std::string>& install_sent,
+    std::set<std::string>& provision_inflight,
+    std::set<std::string>& lan_report_seen,
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>& cooldown,
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>& deadline,
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>& retry_at,
+    std::unordered_map<std::string, std::string>& list_seq,
+    std::unordered_map<std::string, std::string>& install_seq,
+    const std::string& keep_dev)
+{
+    auto erase_set = [&](std::set<std::string>& entries) {
+        for (auto it = entries.begin(); it != entries.end(); ) {
+            if (*it == keep_dev) ++it;
+            else                 it = entries.erase(it);
+        }
+    };
+    auto erase_seq = [&](std::unordered_map<std::string, std::string>& entries) {
+        for (auto it = entries.begin(); it != entries.end(); ) {
+            if (it->first == keep_dev) ++it;
+            else                       it = entries.erase(it);
+        }
+    };
+    auto erase_time =
+        [&](std::unordered_map<std::string, std::chrono::steady_clock::time_point>&
+                entries) {
+            for (auto it = entries.begin(); it != entries.end(); ) {
+                if (it->first == keep_dev) ++it;
+                else                       it = entries.erase(it);
+            }
+        };
+    erase_set(install_sent);
+    erase_set(provision_inflight);
+    erase_set(lan_report_seen);
+    erase_time(cooldown);
+    erase_time(deadline);
+    erase_time(retry_at);
+    erase_seq(list_seq);
+    erase_seq(install_seq);
+}
+
 } // namespace
 
 static std::atomic<Agent*> s_active_agent{nullptr};
@@ -3679,8 +3722,21 @@ int Agent::connect_cloud()
             // (CloudSession clears active_ too), and the status we hold may be
             // minutes stale by the time we are back, so bootstrap again on the
             // next CONNACK.
+            // Require a fresh full push_status snapshot before stock-parity
+            // app-cert provisioning may fire again. Clear stale provisioning
+            // latches for cloud devices (everything but the active LAN session
+            // device) so the reconnect can re-provision.
             std::lock_guard<std::mutex> lk(mu_);
             cloud_kickstarted_devs_.clear();
+            cloud_full_status_devs_.clear();
+            cloud_notified_devs_.clear();
+            const std::string lan_dev =
+                lan_session_ ? lan_session_->dev_id() : std::string{};
+            clear_provision_latches_except(
+                app_cert_install_sent_, app_cert_provision_inflight_,
+                lan_report_seen_, app_cert_install_cooldown_,
+                app_cert_install_deadline_, app_cert_retry_at_,
+                app_cert_list_seq_, app_cert_install_seq_, lan_dev);
         }
     };
 
@@ -3700,23 +3756,19 @@ int Agent::disconnect_cloud()
         std::lock_guard<std::mutex> lk(mu_);
         sess = std::move(cloud_session_);
         devs.swap(cloud_connected_devs_);
+        cloud_full_status_devs_.clear();
         cloud_notified_devs_.clear();
         cloud_kickstarted_devs_.clear();
         if (lan_session_) lan_dev = lan_session_->dev_id();
-        // Drop install latches for everything except an active LAN session
-        // (that session still owns its once-per-session install).
-        for (auto it = app_cert_install_sent_.begin();
-             it != app_cert_install_sent_.end(); ) {
-            if (*it == lan_dev) ++it;
-            else                it = app_cert_install_sent_.erase(it);
-        }
-        // Same for the refusal cooldown, so a reconnect retries the install
-        // instead of signing unacknowledged until the cooldown runs out.
-        for (auto it = app_cert_install_cooldown_.begin();
-             it != app_cert_install_cooldown_.end(); ) {
-            if (it->first == lan_dev) ++it;
-            else                      it = app_cert_install_cooldown_.erase(it);
-        }
+        // Drop provisioning latches for everything except an active LAN
+        // session (that session still owns its once-per-session install), so
+        // a cloud reconnect retries the install instead of reusing stale
+        // sequence ids, deadlines or a refusal cooldown.
+        clear_provision_latches_except(
+            app_cert_install_sent_, app_cert_provision_inflight_,
+            lan_report_seen_, app_cert_install_cooldown_,
+            app_cert_install_deadline_, app_cert_retry_at_,
+            app_cert_list_seq_, app_cert_install_seq_, lan_dev);
     }
     if (sess) sess->stop();
     // Release cached RSA pubkeys learned during this cloud session.
@@ -3795,10 +3847,21 @@ int Agent::cloud_del_subscribe(const std::vector<std::string>& dev_ids)
     {
         std::lock_guard<std::mutex> lk(mu_);
         sess = cloud_session_;
+        const std::string lan_dev =
+            lan_session_ ? lan_session_->dev_id() : std::string{};
         for (const auto& d : dev_ids) {
             cloud_connected_devs_.erase(d);
+            cloud_full_status_devs_.erase(d);
             cloud_notified_devs_.erase(d);
             cloud_kickstarted_devs_.erase(d);
+            if (!lan_dev.empty() && d == lan_dev) {
+                // The active LAN session still owns its once-per-session
+                // install latches when the cloud subscription is deferred to
+                // LAN priority.
+                OBN_DEBUG("cloud_del_subscribe: dev=%s active LAN session; "
+                          "keeping app-cert install latches", d.c_str());
+                continue;
+            }
             app_cert_install_sent_.erase(d);
             app_cert_install_cooldown_.erase(d);
         }

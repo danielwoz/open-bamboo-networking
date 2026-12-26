@@ -501,6 +501,187 @@ static int test_agent_stock_parity_cert_provision_trigger()
     return 0;
 }
 
+static std::string slurp_file(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream os;
+    os << in.rdbuf();
+    return os.str();
+}
+
+template <typename Broker>
+static bool has_unsubscription(const Broker& broker, const std::string& topic)
+{
+    for (const auto& t : broker.unsubscriptions())
+        if (t == topic) return true;
+    return false;
+}
+
+static int test_agent_stock_parity_provision_reconnect()
+{
+    TestDir td;
+    TlsBrokerMock broker(td.cert_path, td.key_path, 0);
+    CHECK(broker.port() > 0);
+    td.load_config(broker.port(), true, /*stock_parity=*/true,
+                   /*cloud_pushall_on_connect=*/true);
+    td.seed_auth("1234567890", "synthetic-token");
+    td.write_slicer_cert_crl();
+
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return broker.got_connect() && broker.got_connack(); }, 5000));
+    CHECK(a.cloud_add_subscribe({"DEV1"}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_subscription(broker, "device/DEV1/report");
+    }, 5000));
+
+    broker.queue_publish("device/DEV1/report",
+        R"({"print":{"command":"push_status","msg":0,"sequence_id":"2"}})");
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "app_cert_list").size() == 1;
+    }, 5000));
+
+    // Close the transport cleanly while the first provisioning sequence is in
+    // flight, so libmosquitto reconnects.
+    broker.close_client_cleanly();
+    CHECK(wait_until([&] { return broker.connect_count() >= 2; }, 8000));
+    CHECK(wait_until([&] {
+        int n = 0;
+        for (const auto& t : broker.subscriptions())
+            if (t == "device/DEV1/report") ++n;
+        return n >= 2;
+    }, 5000));
+
+    // Cleared latches let the post-reconnect full snapshot provision again.
+    broker.queue_publish("device/DEV1/report",
+        R"({"print":{"command":"push_status","msg":0,"sequence_id":"3"}})");
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "app_cert_list").size() == 2;
+    }, 5000));
+
+    a.disconnect_cloud();
+    return 0;
+}
+
+static int test_agent_cloud_del_subscribe_preserves_lan_latch()
+{
+    TestDir td;
+    TlsBrokerMock cloud_broker(td.cert_path, td.key_path, 0);
+    lanmock::MqttBrokerMock lan_broker;
+    CHECK(cloud_broker.port() > 0);
+    CHECK(lan_broker.port() > 0);
+    td.load_config(cloud_broker.port(), true, /*stock_parity=*/true,
+                   /*cloud_pushall_on_connect=*/true);
+    td.seed_auth("1234567890", "synthetic-token");
+    td.write_slicer_cert_crl();
+
+    obn::LanSession::test_set_port_override(lan_broker.port());
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    const std::string dev = "DEV1";
+
+    // Provision over cloud first: full snapshot -> app_cert_list -> install
+    // reply success, latching app_cert_install_sent_ for DEV1.
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return cloud_broker.got_connect() && cloud_broker.got_connack();
+    }, 5000));
+    CHECK(a.cloud_add_subscribe({dev}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_subscription(cloud_broker, "device/DEV1/report");
+    }, 5000));
+
+    cloud_broker.queue_publish("device/DEV1/report",
+        R"({"print":{"command":"push_status","msg":0,"sequence_id":"3"}})");
+    CHECK(wait_until([&] {
+        return pubs_with_command(cloud_broker, "device/DEV1/request",
+                                 "app_cert_list").size() == 1;
+    }, 5000));
+    const auto list_pubs = pubs_with_command(
+        cloud_broker, "device/DEV1/request", "app_cert_list");
+    auto list_json = obn::json::parse(list_pubs[0].payload);
+    CHECK(list_json.has_value());
+    const std::string list_seq = list_json->find("security.sequence_id").as_string();
+    CHECK(!list_seq.empty());
+
+    cloud_broker.queue_publish("device/DEV1/report",
+        std::string(R"({"security":{"command":"app_cert_list","cert_ids":[],)"
+                    R"("result":"SUCCESS","sequence_id":")") +
+        list_seq + R"(","type":"app"}})");
+    CHECK(wait_until([&] {
+        return pubs_with_command(cloud_broker, "device/DEV1/request",
+                                 "app_cert_install").size() == 1;
+    }, 5000));
+    const auto install_pubs = pubs_with_command(
+        cloud_broker, "device/DEV1/request", "app_cert_install");
+    auto install_json = obn::json::parse(install_pubs[0].payload);
+    CHECK(install_json.has_value());
+    const std::string install_seq =
+        install_json->find("security.sequence_id").as_string();
+    CHECK(!install_seq.empty());
+
+    const std::string server_cert = slurp_file(td.cert_path);
+    CHECK(!server_cert.empty());
+    cloud_broker.queue_publish("device/DEV1/report",
+        std::string(R"({"security":{"command":"app_cert_install","sequence_id":")") +
+        install_seq + R"(","result":"SUCCESS","printer_cert":)" +
+        obn::json::Value(server_cert).dump() + "}}");
+    CHECK(wait_until([&] {
+        return fs::is_regular_file(td.dir / "certs" / "DEV1.pem");
+    }, 5000));
+
+    // An active LAN session to DEV1 now shares the same install-success latch.
+    CHECK(a.connect_printer(dev, "127.0.0.1", "bblp", "testcode",
+                            /*use_ssl=*/false) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_subscription(lan_broker, "device/DEV1/report");
+    }, 5000));
+
+    // Deferring the cloud subscription to LAN priority must keep the active
+    // LAN device's install latches.
+    CHECK(a.cloud_del_subscribe({dev}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_unsubscription(cloud_broker, "device/DEV1/report");
+    }, 5000));
+    CHECK(a.cloud_add_subscribe({dev}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        int n = 0;
+        for (const auto& t : cloud_broker.subscriptions())
+            if (t == "device/DEV1/report") ++n;
+        return n >= 2;
+    }, 5000));
+
+    std::mutex cb_mu;
+    int reports = 0;
+    a.set_on_message_fn([&](std::string, std::string) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        ++reports;
+    });
+    cloud_broker.queue_publish("device/DEV1/report",
+        R"({"print":{"command":"push_status","msg":0,"sequence_id":"5"}})");
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        return reports >= 1;
+    }, 5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+    // The preserved latch stops the cloud full snapshot from starting a second
+    // provisioning sequence (which would publish over the preferred LAN link).
+    CHECK(pubs_with_command(cloud_broker, "device/DEV1/request",
+                            "app_cert_list").size() == 1);
+    CHECK(pubs_with_command(lan_broker, "device/DEV1/request",
+                            "app_cert_list").empty());
+
+    a.set_on_message_fn(nullptr);
+    a.disconnect_cloud();
+    a.disconnect_printer();
+    obn::LanSession::test_set_port_override(0);
+    return 0;
+}
+
+// Logged-out user_logout(false) polls must not discard fetched app-cert
+// material; an actual logged-in logout resets the latch and drops the override.
 int main()
 {
     std::signal(SIGPIPE, SIG_IGN);
@@ -516,6 +697,10 @@ int main()
         {"subscriptions_and_publish", test_connected_subscriptions_and_publish},
         {"agent_stock_parity_cert_provision_trigger",
          test_agent_stock_parity_cert_provision_trigger},
+        {"agent_stock_parity_provision_reconnect",
+         test_agent_stock_parity_provision_reconnect},
+        {"agent_cloud_del_subscribe_preserves_lan_latch",
+         test_agent_cloud_del_subscribe_preserves_lan_latch},
     };
     for (const auto& c : cases) {
         const int rc = c.fn();
