@@ -600,12 +600,10 @@ private:
 
     // Publishes one pushing.pushall per freshly subscribed cloud device so the
     // device panel fills in without waiting for the printer to volunteer
-    // telemetry. Stock plugins do the same (research/06.02: kickstart pushall
-    // with the constant sequence_id "0"); we need it because our cloud
-    // bootstrap is otherwise report-driven — Studio only hears
-    // on_printer_connected once a report arrives, and only then asks for a
-    // snapshot, so a silent printer never gets bootstrapped at all. Safe to
-    // call repeatedly: each device is asked at most once per cloud session.
+    // telemetry. This is OBN's default bootstrap only: stock 02.09.02.50 does
+    // not send an autonomous pushall on connect or subscribe, so stock_parity
+    // suppresses this and leaves the request to the slicer. Safe to call
+    // repeatedly: each device is asked at most once per cloud session.
     void kickstart_cloud_status();
 
     mutable std::mutex mu_;
