@@ -53,17 +53,36 @@ PackedDevKey parse_packed_dev_key(const std::string& raw)
     const auto b3 = raw.find('|', b2 + 1);
     const std::string protos_spec = raw.substr(b2 + 1, b3 == std::string::npos ? std::string::npos : b3 - (b2 + 1));
 
-    std::stringstream ss(protos_spec);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
-        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
-        if (!item.empty()) {
-            result.protocols.push_back(item);
-        }
-    }
+    // Studio packs the protocols segment as a JSON fragment, e.g.
+    // "tutk","agora" (quotes included), "agora", or "" (no protocol).
+    // Parse it as a JSON array of strings; unquoted comma lists are still
+    // accepted by the token splitter below.
+    std::string trimmed = protos_spec;
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
 
-    if (result.protocols.empty()) {
+    if (!trimmed.empty()) {
+        std::string perr;
+        auto arr = obn::json::parse("[" + trimmed + "]", &perr);
+        if (arr && arr->is_array()) {
+            for (const auto& item : arr->as_array()) {
+                if (item.is_string() && !item.as_string().empty())
+                    result.protocols.push_back(item.as_string());
+            }
+        } else {
+            std::stringstream ss(trimmed);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+                while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+                if (item.size() >= 2 && item.front() == '"' && item.back() == '"')
+                    item = item.substr(1, item.size() - 2);
+                if (!item.empty()) result.protocols.push_back(item);
+            }
+        }
+        // An explicit empty literal ("") means no protocol was requested.
+        if (result.protocols.empty()) return result;
+    } else {
         result.protocols = {"tutk", "agora"};
     }
 
