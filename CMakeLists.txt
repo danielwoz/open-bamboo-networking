@@ -948,6 +948,10 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     target_include_directories(json_lite_test PRIVATE include)
     add_test(NAME json_lite COMMAND json_lite_test)
 
+    add_executable(mqtt_seq_test tests/mqtt_seq_test.cpp tests/config_stub.cpp)
+    target_include_directories(mqtt_seq_test PRIVATE include)
+    add_test(NAME mqtt_seq COMMAND mqtt_seq_test)
+
     add_executable(http_redact_test tests/http_redact_test.cpp
         src/http_client.cpp
         src/log.cpp
