@@ -1398,6 +1398,26 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     target_link_libraries(lan_bind_tcp_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     add_test(NAME lan_bind_tcp COMMAND lan_bind_tcp_test)
 
+    # TLS dial, verified/skipped handshakes, and SSL read/write timeout helpers
+    # against loopback TLS servers (no printer or network dependency).
+    if(NOT WIN32)
+        find_package(Threads REQUIRED)
+        add_executable(tls_dial_test tests/tls_dial_test.cpp
+            tests/lan_mocks.hpp
+            src/config.cpp
+            src/lan_tls.cpp
+            src/log.cpp
+            src/net_compat.cpp
+            src/os_compat.cpp
+            src/tls_dial.cpp)
+        target_include_directories(tls_dial_test PRIVATE include ${OBN_GENERATED_DIR})
+        target_compile_definitions(tls_dial_test PRIVATE
+            ABI_VERSION=${OBN_ABI_VERSION_HEX})
+        target_link_libraries(tls_dial_test PRIVATE
+            OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+        add_test(NAME tls_dial COMMAND tls_dial_test)
+    endif()
+
     # Unit tests for packed key parsing, ttcode body/response, and URL minting.
     add_executable(camera_url_test tests/camera_url_test.cpp
         src/camera_url.cpp
