@@ -56,4 +56,13 @@ void sort_headers(std::vector<std::pair<std::string, std::string>>& headers)
                      [&](const auto& a, const auto& b) { return rank(a.first) < rank(b.first); });
 }
 
+std::string windows_app_cert_id()
+{
+#ifdef OBN_WINDOWS_APP_CERT_ID
+    return OBN_WINDOWS_APP_CERT_ID;
+#else
+    return {};
+#endif
+}
+
 } // namespace obn::stock_identity

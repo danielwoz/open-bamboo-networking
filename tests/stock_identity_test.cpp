@@ -1,6 +1,7 @@
 // Stock Windows cloud identity rules (obn::stock_identity and
 // http::build_headers): header order and X-BBL-Executable-Env absence on
-// Bambu hosts and X-BBL-Language passthrough.
+// Bambu hosts, X-BBL-Language passthrough and the app-cert application id
+// selection.
 
 #include "obn/cloud_auth.hpp"
 #include "obn/http_client.hpp"
@@ -109,10 +110,20 @@ static void test_build_headers_bambu_host()
     CHECK(obn::http::build_headers(s3, true) == obn::http::build_headers(s3, false));
 }
 
+static void test_windows_app_cert_id()
+{
+#ifdef OBN_WINDOWS_APP_CERT_ID
+    CHECK(obn::stock_identity::windows_app_cert_id() == OBN_WINDOWS_APP_CERT_ID);
+#else
+    CHECK(obn::stock_identity::windows_app_cert_id().empty());
+#endif
+}
+
 int main()
 {
     test_header_order();
     test_build_headers_bambu_host();
+    test_windows_app_cert_id();
     if (g_fail) {
         std::fprintf(stderr, "stock_identity_test: %d failure(s)\n", g_fail);
         return 1;

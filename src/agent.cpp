@@ -1,4 +1,5 @@
 #include "obn/agent.hpp"
+#include "obn/stock_identity.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -3385,6 +3386,19 @@ bool Agent::refresh_app_cert_status()
         }
     }
     std::string app_id = obn::signing::app_cert_leaf_cn();
+#if defined(_WIN32)
+    // Stock Windows presents the Windows application id, never the Linux
+    // one below; without a configured Windows id the request is not sent.
+    if (app_id.empty() && obn::config::current().stock_parity) {
+        app_id = obn::stock_identity::windows_app_cert_id();
+        if (app_id.empty()) {
+            OBN_WARN("app cert status: no Windows application id configured "
+                     "(slicer leaf or OBN_WINDOWS_APP_CERT_ID); skipping");
+            return false;
+        }
+    }
+#endif
+
     if (app_id.empty()) {
         // The stock 02.08.04+ cloud leaf CN; the status path needs it even
         // when local app cert files are not present yet.

@@ -84,6 +84,18 @@ _obn_byte_to_hex2(${_obn_b2} _obn_h2)
 set(OBN_ABI_VERSION_HEX "0x${_obn_h0}${_obn_h1}${_obn_h2}")
 message(STATUS "obn: ABI_VERSION=${OBN_ABI_VERSION_HEX} (from OBN_VERSION=${OBN_VERSION})")
 
+# The stock plugin's app-cert application id on Windows, used by stock_parity
+# for the cert-status request when no slicer leaf certificate is configured.
+# Empty: the request is skipped on Windows rather than sending another OS's id.
+set(OBN_WINDOWS_APP_CERT_ID "" CACHE STRING
+    "Windows app-cert application id for stock_parity cert-status requests")
+if(OBN_WINDOWS_APP_CERT_ID)
+    if(NOT OBN_WINDOWS_APP_CERT_ID MATCHES "^[A-Za-z0-9-]+$")
+        message(FATAL_ERROR "OBN_WINDOWS_APP_CERT_ID may hold only letters, digits and '-'")
+    endif()
+    add_compile_definitions(OBN_WINDOWS_APP_CERT_ID="${OBN_WINDOWS_APP_CERT_ID}")
+endif()
+
 # The default of obn.conf's stock_parity option. OFF keeps upstream's
 # behaviour; builds can turn it ON so the plugin follows the stock plugin's
 # externally visible LAN connect and app-certificate provisioning sequence.
