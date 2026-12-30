@@ -11,6 +11,8 @@
 //
 // Argv: <flow.json fixture path>
 
+#include "test_net_compat.hpp"   // POSIX sockets or Winsock2
+
 #include "obn/agent.hpp"
 #include "obn/cloud_auth.hpp"
 #include "obn/cloud_presets.hpp"
@@ -30,10 +32,6 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cctype>
@@ -41,8 +39,6 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <dlfcn.h>
-#include <libgen.h>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -116,7 +112,7 @@ struct Rec {
     std::string method, path, body;
     std::vector<std::pair<std::string,std::string>> headers;
     bool has(const char* n) const {
-        for (auto& h : headers) if (::strcasecmp(h.first.c_str(), n) == 0) return true;
+        for (auto& h : headers) if (testnet::str_case_cmp(h.first.c_str(), n) == 0) return true;
         return false;
     }
 };
@@ -128,33 +124,33 @@ struct Rec {
 class MockServer {
 public:
     MockServer() {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        int one = 1; ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        fd_ = testnet::open_socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1; testnet::set_opt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
         ::bind(fd_, (sockaddr*)&a, sizeof a);
         socklen_t len = sizeof a; ::getsockname(fd_, (sockaddr*)&a, &len);
         port_ = ntohs(a.sin_port);
         ::listen(fd_, 16);
         // 200ms accept timeout so the loop can observe stop_.
-        timeval tv{0, 200000}; ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        timeval tv{0, 200000}; testnet::set_rcvtimeo(fd_, tv);
         th_ = std::thread([this]{ loop(); });
     }
-    ~MockServer() { stop_ = true; if (th_.joinable()) th_.join(); if (fd_ >= 0) ::close(fd_); }
+    ~MockServer() { stop_ = true; if (th_.joinable()) th_.join(); if (fd_ >= 0) testnet::close_socket(fd_); }
     int port() const { return port_; }
     std::vector<Rec> records() { std::lock_guard<std::mutex> lk(mu_); return recs_; }
 
 private:
     void loop() {
         while (!stop_) {
-            int c = ::accept(fd_, nullptr, nullptr);
+            int c = testnet::accept_socket(fd_);
             if (c < 0) continue;
             handle(c);
-            ::close(c);
+            testnet::close_socket(c);
         }
     }
     static std::string read_line_hdr(int c, std::string& buf) {
         while (buf.find("\r\n\r\n") == std::string::npos) {
-            char tmp[4096]; ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            char tmp[4096]; ssize_t n = testnet::recv_bytes(c, tmp, sizeof tmp, 0);
             if (n <= 0) break;
             buf.append(tmp, n);
         }
@@ -188,13 +184,13 @@ private:
                 std::string v = line.substr(colon + 1);
                 while (!v.empty() && (v.front()==' '||v.front()=='\t')) v.erase(v.begin());
                 r.headers.push_back({k, v});
-                if (::strcasecmp(k.c_str(), "content-length") == 0) content_length = std::stoul(v);
+                if (testnet::str_case_cmp(k.c_str(), "content-length") == 0) content_length = std::stoul(v);
             }
             pos = e + 2;
         }
         // read the rest of the body if needed
         while (body.size() < content_length) {
-            char tmp[4096]; ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            char tmp[4096]; ssize_t n = testnet::recv_bytes(c, tmp, sizeof tmp, 0);
             if (n <= 0) break;
             body.append(tmp, n);
         }
@@ -205,7 +201,7 @@ private:
         std::string out =
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
             + std::to_string(resp.size()) + "\r\n\r\n" + resp;
-        ::send(c, out.data(), out.size(), 0);
+        testnet::send_bytes(c, out.data(), out.size(), 0);
     }
     // Enough JSON for each OSS parser to accept and proceed. Presigned upload
     // URLs point back at this mock so the S3 PUTs are recorded here too.
@@ -257,6 +253,10 @@ struct Step {
 };
 struct Fixture {
     std::string flow, channel;
+    std::string os;              // meta.os
+    std::string kind;            // meta.kind ("evidence" for non-replayable records)
+    bool published{true};        // meta.published (false: stock refused to publish)
+    obn::json::Value id_values;  // identity_block.values
     std::vector<std::string> id_order;
     std::vector<Step> steps;
     obn::json::Value driver;     // "driver" block: PrintParams inputs for start_print
@@ -271,6 +271,11 @@ static bool load_fixture(const std::string& path, Fixture& fx, std::string& err)
     fx.flow    = root->find("meta").find("flow").as_string();
     fx.channel = root->find("meta").find("channel").as_string();
     fx.driver  = root->find("driver");   // copy (null for non-start_print flows)
+    fx.os      = root->find("meta").find("os").as_string();
+    fx.kind    = root->find("meta").find("kind").as_string();
+    if (root->find("meta").find("published").is_bool())
+        fx.published = root->find("meta").find("published").as_bool();
+    fx.id_values = root->find("identity_block").find("values");
     for (auto& h : root->find("identity_block").find("order").as_array())
         fx.id_order.push_back(h.as_string());
     for (auto& s : root->find("steps").as_array()) {
@@ -327,7 +332,7 @@ static void check_headers(const Step& st, const Rec& r) {
         const std::string& name = st.id_order[i];
         int idx = -1;
         for (size_t j = 0; j < r.headers.size(); ++j)
-            if (::strcasecmp(r.headers[j].first.c_str(), name.c_str()) == 0) { idx = (int)j; break; }
+            if (testnet::str_case_cmp(r.headers[j].first.c_str(), name.c_str()) == 0) { idx = (int)j; break; }
         if (idx < 0) continue;
         if (idx < last)
             FAILF("[%s] header %s out of JA4H order", st.id.c_str(), name.c_str());
@@ -560,8 +565,8 @@ static void drive_lan_start_print(obn::Agent& a, const Fixture& fx,
 
     lanmock::FtpsMock      ftp(crt, key);
     lanmock::MqttBrokerMock mqtt;
-    setenv("OBN_LAN_FTP_PORT",  std::to_string(ftp.port()).c_str(),  1);
-    setenv("OBN_LAN_MQTT_PORT", std::to_string(mqtt.port()).c_str(), 1);
+    testnet::set_env("OBN_LAN_FTP_PORT", std::to_string(ftp.port()).c_str());
+    testnet::set_env("OBN_LAN_MQTT_PORT", std::to_string(mqtt.port()).c_str());
 
     // Bring up the LAN MQTT session (plain; port overridden to the mock broker).
     int rc = a.connect_printer(p.dev_id, "127.0.0.1", "bblp", p.password, /*use_ssl=*/false);
@@ -631,8 +636,8 @@ static void drive_lan_only_print(obn::Agent& a, const Fixture& fx,
 
     lanmock::FtpsMock      ftp(crt, key);
     lanmock::MqttBrokerMock mqtt;
-    setenv("OBN_LAN_FTP_PORT",  std::to_string(ftp.port()).c_str(),  1);
-    setenv("OBN_LAN_MQTT_PORT", std::to_string(mqtt.port()).c_str(), 1);
+    testnet::set_env("OBN_LAN_FTP_PORT", std::to_string(ftp.port()).c_str());
+    testnet::set_env("OBN_LAN_MQTT_PORT", std::to_string(mqtt.port()).c_str());
 
     // Bring up the LAN MQTT session (plain; port overridden to the mock broker).
     int rc = a.connect_printer(p.dev_id, "127.0.0.1", "bblp", p.password, /*use_ssl=*/false);
@@ -842,9 +847,9 @@ static void drive_ctrl_storage_list(const Fixture& fx, const std::string& dir) {
     if (!listing.empty()) ftp.set_listing(listing);
 
     // The bridge picks these up from the environment (same process as the .so).
-    setenv("OBN_FORCE_FTPS", "1", 1);
-    setenv("OBN_SKIP_TLS_VERIFY", "1", 1);
-    setenv("OBN_LAN_FTP_PORT", std::to_string(ftp.port()).c_str(), 1);
+    testnet::set_env("OBN_FORCE_FTPS", "1");
+    testnet::set_env("OBN_SKIP_TLS_VERIFY", "1");
+    testnet::set_env("OBN_LAN_FTP_PORT", std::to_string(ftp.port()).c_str());
 
     std::string code   = fx.driver.find("access_code").as_string();
     std::string serial = fx.driver.find("dev_id").as_string();
@@ -949,13 +954,13 @@ static void drive_ssdp(const Fixture& fx) {
 
     // 2) Live listener over loopback: pick a free UDP port, start Discovery,
     //    unicast the genuine packet to it, assert the callback JSON.
-    int probe = ::socket(AF_INET, SOCK_DGRAM, 0);
+    int probe = testnet::open_socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in pa{}; pa.sin_family = AF_INET;
     pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK); pa.sin_port = 0;
     ::bind(probe, (sockaddr*)&pa, sizeof pa);
     socklen_t plen = sizeof pa; ::getsockname(probe, (sockaddr*)&pa, &plen);
     int port = ntohs(pa.sin_port);
-    ::close(probe);
+    testnet::close_socket(probe);
 
     obn::ssdp::Discovery disc;
     std::mutex jm; std::string got_json;
@@ -964,16 +969,16 @@ static void drive_ssdp(const Fixture& fx) {
             if (got_json.empty()) got_json = std::move(j);
         })) { FAILF("[ssdp] Discovery.start(:%d) failed", port); return; }
 
-    int tx = ::socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = testnet::open_socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in dst{}; dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK); dst.sin_port = htons(port);
     for (int i = 0; i < 40; ++i) {
-        ::sendto(tx, packet.data(), packet.size(), 0, (sockaddr*)&dst, sizeof dst);
+        ::sendto(tx, packet.data(), static_cast<int>(packet.size()), 0, (sockaddr*)&dst, sizeof dst);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         std::lock_guard<std::mutex> lk(jm);
         if (!got_json.empty()) break;
     }
-    ::close(tx);
+    testnet::close_socket(tx);
     disc.stop();
 
     std::string live; { std::lock_guard<std::mutex> lk(jm); live = got_json; }
@@ -1236,26 +1241,33 @@ static void drive_cloud_mqtt_session(const Fixture& fx, const std::string& dir) 
 
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
+#ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);   // socket writes to a closed mock peer must not kill us
+#endif
+    testnet::winsock_ready();
     // Identity headers now detect the real host OS version + UI language; pin
     // the linux fixtures' captured values so the suite is host-independent.
-    setenv("BBL_OS_TYPE", "linux", 1);
-    setenv("BBL_OS_VERSION", "5.15.0", 1);
-    setenv("BBL_LANGUAGE", "en-US", 1);
-    setenv("BBL_DEVICE_ID", "887b3544-9221-4b48-9838-cc01c35e6e8d", 1);
+    testnet::set_env("BBL_OS_TYPE", "linux");
+    testnet::set_env("BBL_OS_VERSION", "5.15.0");
+    testnet::set_env("BBL_LANGUAGE", "en-US");
+    testnet::set_env("BBL_DEVICE_ID", "887b3544-9221-4b48-9838-cc01c35e6e8d");
     if (!lanmock::make_self_signed(kMockCertPem, kMockKeyPem)) {
         std::fprintf(stderr, "failed to generate mock cert/key\n"); return 2;
     }
     if (argc < 2) { std::fprintf(stderr, "usage: %s <flow.json>\n", argv[0]); return 2; }
     Fixture fx; std::string err;
     if (!load_fixture(argv[1], fx, err)) { std::fprintf(stderr, "fixture load: %s\n", err.c_str()); return 2; }
+    if (fx.os == "windows") {
+        // Windows fixtures: pin the captured Windows identity instead.
+        testnet::set_env("BBL_OS_TYPE", "windows");
+        testnet::set_env("BBL_OS_VERSION", fx.id_values.find("X-BBL-OS-Version").as_string().c_str());
+    }
 
     MockServer mock;
     std::string host = "http://127.0.0.1:" + std::to_string(mock.port());
 
     // point OSS config at the mock
-    char tmpl[] = "/tmp/obn_wire_XXXXXX";
-    std::string dir = mkdtemp(tmpl);
+    std::string dir = testnet::make_temp_dir("obn_wire_");
     { std::ofstream cf(dir + "/obn.conf");
       cf << "cloud_global_api_host=" << host << "\n"
          << "cloud_global_web_host=" << host << "\n"
@@ -1265,12 +1277,23 @@ int main(int argc, char** argv) {
     obn::config::load_or_create(dir);
 
     // Fixture directory (for resolving start_print upload assets).
-    std::string fxpath = argv[1];
-    std::vector<char> fxbuf(fxpath.begin(), fxpath.end()); fxbuf.push_back('\0');
-    std::string fxdir = ::dirname(fxbuf.data());
+    std::string fxdir = testnet::dir_name(argv[1]);
 
     std::fprintf(stderr, "wire-compliance: flow=%s channel=%s host=%s\n",
                  fx.flow.c_str(), fx.channel.c_str(), host.c_str());
+
+    // Records that are not a replayable wire contract are reported as skipped
+    // with the reason instead of being dropped.
+    if (fx.kind == "evidence") {
+        std::fprintf(stderr, "  SKIP: evidence-only record (UI, watcher or ABI summary of a "
+                             "stock run); no replayable wire steps\n");
+        return 77;
+    }
+    if (!fx.published) {
+        std::fprintf(stderr, "  SKIP: the stock plugin refused to publish this command "
+                             "(unsigned host); not a wire contract\n");
+        return 77;
+    }
 
     if (fx.flow == "login") {
         drive_login();
