@@ -226,6 +226,8 @@ cmake --install build --config Release
 
 With `OBN_DEFAULT_STOCK_PARITY=ON` (or `stock_parity = 1` in `obn.conf`), a Windows build presents the stock Windows application certificate id on the app-cert status request. That id is not in the source: pass it with `-DOBN_WINDOWS_APP_CERT_ID=<id>` (letters, digits and `-`). Without it, and without a slicer certificate whose leaf names the id, a Windows stock-parity build skips that request instead of sending the Linux id.
 
+`OBN_BUILD_TESTS=ON` builds the unit tests, `abi_surface_test` and the wire-compliance harness on Windows too; `ctest` there replays `tests/wire-fixtures/windows/`.
+
 ## Manual installation
 
 First, copy the plugin binaries themselves: `*.so` on Linux and `*.dll` on Windows.

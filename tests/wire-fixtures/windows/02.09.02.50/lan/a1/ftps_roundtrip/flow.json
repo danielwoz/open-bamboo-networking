@@ -1,0 +1,58 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "a1",
+    "flow": "ftps_roundtrip",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "client": "Windows curl.exe (Schannel), implicit FTPS :990, PASV",
+    "file": "win_capture_20261228_a1.gcode.3mf (63244 B)",
+    "steps": {
+      "list_before": {
+        "rc": 0,
+        "s": 2.62,
+        "entries": 21,
+        "has_test_file": false,
+        "curl": "HTTP=226 T=1.712899 SZ=0/423"
+      },
+      "stor": {
+        "rc": 0,
+        "s": 3.04,
+        "curl": "HTTP=226 T=2.164410 SZ=63244/0"
+      },
+      "size": {
+        "rc": 0,
+        "s": 1.83,
+        "curl": "HTTP=502 T=0.881821 SZ=0/0"
+      },
+      "retr": {
+        "rc": 0,
+        "s": 2.81,
+        "curl": "HTTP=226 T=1.952490 SZ=0/63244"
+      },
+      "hash": {
+        "rc": 0,
+        "s": 0.89
+      },
+      "dele": {
+        "rc": 0,
+        "s": 2.67,
+        "curl": "HTTP=226 T=1.736846 SZ=0/423"
+      },
+      "list_after": {
+        "rc": 0,
+        "s": 2.47,
+        "entries": 21,
+        "has_test_file": false,
+        "curl": "HTTP=226 T=1.669721 SZ=0/423"
+      }
+    },
+    "sha256_equal": true
+  }
+}

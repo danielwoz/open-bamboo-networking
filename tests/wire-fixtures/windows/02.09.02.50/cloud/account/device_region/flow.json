@@ -1,0 +1,83 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "account",
+    "flow": "device_region",
+    "source": "BambuStudio",
+    "logged_in": true,
+    "responses": [
+      {
+        "method": "POST",
+        "path": "/v1/user-service/device/region",
+        "status": 200,
+        "resp_len": 31
+      }
+    ]
+  },
+  "identity_block": {
+    "order": [
+      "Host",
+      "User-Agent",
+      "Authorization",
+      "X-BBL-Agent-OS-Type",
+      "X-BBL-Agent-Version",
+      "X-BBL-Client-Name",
+      "X-BBL-Client-Type",
+      "X-BBL-Client-Version",
+      "X-BBL-Device-ID",
+      "X-BBL-Executable-info",
+      "X-BBL-Language",
+      "X-BBL-OS-Type",
+      "X-BBL-OS-Version",
+      "accept",
+      "Content-Type"
+    ],
+    "values": {
+      "Host": "api.bambulab.com",
+      "User-Agent": "bambu_network_agent/02.09.02.50",
+      "Authorization": "<dynamic:Bearer access_token>",
+      "X-BBL-Agent-OS-Type": "windows",
+      "X-BBL-Agent-Version": "02.09.02.50",
+      "X-BBL-Client-Name": "BambuStudio",
+      "X-BBL-Client-Type": "slicer",
+      "X-BBL-Client-Version": "02.09.02.65",
+      "X-BBL-Device-ID": "<dynamic:install-uuid>",
+      "X-BBL-Executable-info": "{\"cert_end_date\":\"null\",\"cert_start_date\":\"null\",\"hash_value\":\"null\",\"issue_name\":\"null\",\"serial_number\":\"null\",\"sign_date\":\"null\",\"subject_name\":\"null\",\"timezone\":\"<dynamic:timezone>\",\"verify_result\":\"-2\"}",
+      "X-BBL-Language": "en-US",
+      "X-BBL-OS-Type": "windows",
+      "X-BBL-OS-Version": "10.0.26300",
+      "accept": "application/json",
+      "Content-Type": "application/json"
+    }
+  },
+  "vars": {},
+  "steps": [
+    {
+      "seq": 1,
+      "id": "v1_user_service_device_region_1",
+      "protocol": "http",
+      "request": {
+        "method": "POST",
+        "host": "api.bambulab.com",
+        "path": "/v1/user-service/device/region",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": true,
+          "authorization": true
+        },
+        "body_json": {
+          "ClientType": "slicer"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

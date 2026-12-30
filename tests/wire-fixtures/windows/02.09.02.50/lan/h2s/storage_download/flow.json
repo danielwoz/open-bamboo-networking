@@ -1,0 +1,54 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "h2s",
+    "flow": "storage_download",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "channel": "CTRL FILE_DOWNLOAD (cmdtype 4) by path; content discarded after hashing",
+    "downloads": {
+      "model": {
+        "what": "model .gcode.3mf from /media/usb0",
+        "frames": 2,
+        "bytes": 31297,
+        "md5_matches_printer": true,
+        "last_reply": [
+          0,
+          0,
+          20480,
+          31297
+        ]
+      },
+      "timelapse": {
+        "what": "timelapse .mp4 from /media/usb0/timelapse",
+        "frames": 6,
+        "bytes": 110564,
+        "md5_matches_printer": true,
+        "last_reply": [
+          0,
+          0,
+          102400,
+          110564
+        ]
+      },
+      "video": {
+        "what": "ipcam recording .mp4 from /media/usb0/ipcam",
+        "frames": 5475,
+        "bytes": 112119046,
+        "md5_matches_printer": true,
+        "last_reply": [
+          0,
+          0,
+          112107520,
+          112119046
+        ]
+      }
+    }
+  }
+}

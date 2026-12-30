@@ -1,0 +1,54 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud_lan",
+    "printer_model": "a1",
+    "flow": "device_command",
+    "source": "BambuStudio",
+    "command": "stop",
+    "driver_source": "abi-captured",
+    "report_source": "abi-captured",
+    "capture": "win_runner host ABI log (abi_tap schema), genuine bambu_networking.dll",
+    "plugin_rc": -4,
+    "plugin_messages": [
+      "unsigned_studio"
+    ],
+    "published": false
+  },
+  "driver": {
+    "dev_id": "039000000000000",
+    "access_code": "1234abcd",
+    "signed": true,
+    "command_json": "{\"print\": {\"command\": \"stop\", \"param\": \"\", \"sequence_id\": \"20030\"}}"
+  },
+  "steps": [
+    {
+      "seq": 1,
+      "id": "publish",
+      "protocol": "mqtt",
+      "channel_only": "cloud_lan",
+      "request": {
+        "topic": "device/{{device_id}}/request",
+        "signed": true,
+        "payload_json": {
+          "print": {
+            "command": "stop",
+            "param": "",
+            "sequence_id": "20030"
+          }
+        }
+      },
+      "expect": {}
+    }
+  ],
+  "captured_reports": [
+    {
+      "fn": "on_message",
+      "dev_id": "",
+      "report": "unsigned_studio"
+    }
+  ]
+}

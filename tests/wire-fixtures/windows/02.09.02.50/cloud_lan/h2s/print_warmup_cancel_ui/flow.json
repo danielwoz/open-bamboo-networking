@@ -1,0 +1,230 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud_lan",
+    "printer_model": "h2s",
+    "flow": "print_warmup_cancel_ui",
+    "source": "BambuStudio",
+    "kind": "evidence",
+    "host": "stock signed Bambu Studio 02.09.02.65 (verify_result 0)",
+    "capture": "ui+watcher"
+  },
+  "evidence": {
+    "file": "porsche boot bracket sliced for the loaded filament (win_porsche_h2s)",
+    "project_file": {
+      "ack_ms_after_send": 16937,
+      "reply": {
+        "ams_mapping": [
+          0,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1
+        ],
+        "ams_mapping2": [
+          {
+            "ams_id": 0,
+            "slot_id": 0
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          }
+        ],
+        "auto_bed_leveling": 2,
+        "bed_leveling": false,
+        "bed_type": "textured_plate",
+        "cfg": "10",
+        "command": "project_file",
+        "err_code": 0,
+        "extrude_cali_flag": 2,
+        "extrude_cali_manual_mode": 0,
+        "file": "win_porsche_h2s.gcode.gcode.3mf",
+        "flow_cali": false,
+        "is_from_mqtt": true,
+        "layer_inspect": true,
+        "nozzle_offset_cali": 2,
+        "param": "Metadata/plate_1.gcode",
+        "reason": "SUCCESS",
+        "result": "SUCCESS",
+        "sequence_id": "20013",
+        "subtask_name": "win_porsche_h2s.gcode",
+        "timelapse": false,
+        "use_ams": true,
+        "vibration_cali": false,
+        "url_shape": "brtc://emmc/<file>",
+        "md5_present": true
+      }
+    },
+    "stop": {
+      "ack_ms_after_confirm": 1842,
+      "reply": {
+        "command": "stop",
+        "err_code": 0,
+        "is_from_mqtt": true,
+        "param": "",
+        "reason": "SUCCESS",
+        "result": "SUCCESS",
+        "sequence_id": "20049"
+      }
+    },
+    "timeline": [
+      {
+        "dt_ms_from_send": 13809,
+        "gcode_state": "FAILED",
+        "stg_cur": -1,
+        "layer_num": 0,
+        "nozzle": [
+          27,
+          0.0
+        ],
+        "bed": [
+          25,
+          0.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 17227,
+        "gcode_state": "PREPARE",
+        "stg_cur": -1,
+        "layer_num": 0,
+        "nozzle": [
+          28,
+          0.0
+        ],
+        "bed": [
+          25,
+          0.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 22718,
+        "gcode_state": "RUNNING",
+        "stg_cur": -1,
+        "layer_num": 0,
+        "nozzle": [
+          27,
+          0.0
+        ],
+        "bed": [
+          25,
+          0.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 29648,
+        "gcode_state": "RUNNING",
+        "stg_cur": 29,
+        "layer_num": 0,
+        "nozzle": [
+          27,
+          0.0
+        ],
+        "bed": [
+          25,
+          0.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 31931,
+        "gcode_state": "RUNNING",
+        "stg_cur": 13,
+        "layer_num": 0,
+        "nozzle": [
+          27,
+          140.0
+        ],
+        "bed": [
+          25,
+          55.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 61276,
+        "gcode_state": "RUNNING",
+        "stg_cur": 74,
+        "layer_num": 0,
+        "nozzle": [
+          144,
+          140.0
+        ],
+        "bed": [
+          45,
+          55.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 99261,
+        "gcode_state": "FAILED",
+        "stg_cur": -1,
+        "layer_num": 0,
+        "nozzle": [
+          140,
+          140.0
+        ],
+        "bed": [
+          55,
+          55.0
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 116434,
+        "gcode_state": "FAILED",
+        "stg_cur": -1,
+        "layer_num": 0,
+        "nozzle": [
+          140,
+          0.0
+        ],
+        "bed": [
+          54,
+          0.0
+        ],
+        "print_error": 50348044
+      }
+    ],
+    "max_layer": 0
+  }
+}

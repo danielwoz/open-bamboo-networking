@@ -1,0 +1,50 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "a1",
+    "flow": "camera_lan_mjpeg",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "url_shape": "bambu:///local/{{dev_ip}}.?port=6000&user=bblp&passwd={{access_code}}&device={{device_id}}&net_ver=02.09.02.50&dev_ver=01.05.00.00&cli_id={{uuid}}&cli_ver=02.09.02.65",
+    "result": {
+      "ok": true,
+      "open_ms": 12,
+      "stream_ms": 2271,
+      "first_sample_ms": 2272,
+      "streams": 1,
+      "width": 1536,
+      "height": 1080,
+      "fps_hint": 1,
+      "format_type": 2,
+      "sub_type": 1,
+      "samples": 5,
+      "keyframes": 5,
+      "bytes": 179513,
+      "measured_fps": 0.6,
+      "last_rc": 2
+    },
+    "library_log": [
+      "[     0 ms] Bambu_Init rc=0",
+      "[     0 ms] Bambu_Create rc=0",
+      "[     0 ms] lib[1] [BambuTunnelLocal::open] port=6000",
+      "[    12 ms] Bambu_Open rc=0 Unknown error!",
+      "[    12 ms] lib[3] [BambuTunnel::start_stream] would block [1], frame_count=0",
+      "[   113 ms] lib[3] [BambuTunnel::start_stream] would block [2], frame_count=0",
+      "[   318 ms] lib[3] [BambuTunnel::start_stream] would block [4], frame_count=0",
+      "[   731 ms] lib[3] [BambuTunnel::start_stream] would block [8], frame_count=0",
+      "[  2271 ms] lib[1] [BambuTunnel::start_stream] ok",
+      "[  2271 ms] Bambu_StartStream rc=0 Unknown error!",
+      "[  2271 ms] lib[1] [BambuTunnel::get_stream_info]",
+      "[  5028 ms] lib[1] [BambuTunnel::stat_log]  FPS:0.4 BPS:14.0K T:0:0:5 B:0%",
+      "[  7179 ms] lib[3] [BambuTunnel::read_sample] would block [64], frame_count=2",
+      "[ 10005 ms] lib[1] [BambuTunnel::stat_log]  FPS:0.4 BPS:14.1K T:0:0:10 B:0%",
+      "[ 10275 ms] lib[1] [BambuTunnelLocal::close]"
+    ]
+  }
+}

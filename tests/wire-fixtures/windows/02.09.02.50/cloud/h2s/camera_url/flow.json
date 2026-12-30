@@ -1,0 +1,26 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "h2s",
+    "flow": "camera_url",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "call": {
+      "rc": 0,
+      "return_ms": 1258,
+      "callback": true,
+      "callback_ms": 1649,
+      "callback_before_return": false,
+      "url_bytes": 70,
+      "query_keys": []
+    },
+    "callback_value": "The specified resource is forbidden. Please check and try again. [403]",
+    "tutk_probe": "see logs"
+  }
+}

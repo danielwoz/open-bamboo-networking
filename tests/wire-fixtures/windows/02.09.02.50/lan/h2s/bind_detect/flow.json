@@ -1,0 +1,30 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "h2s",
+    "flow": "bind_detect",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "call": {
+      "sec_link": "secure"
+    },
+    "result": {
+      "bind_state": "occupied",
+      "command": "detect",
+      "connect_type": "cloud",
+      "dev_id": "093000000000000",
+      "dev_name": "Bambu H2S",
+      "model_id": "O1S",
+      "ms": 2334,
+      "rc": 0,
+      "result_msg": "success",
+      "version": "01.03.00.00"
+    }
+  }
+}

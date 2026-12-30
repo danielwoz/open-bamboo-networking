@@ -1,0 +1,225 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "account",
+    "flow": "mw_probe",
+    "source": "BambuStudio",
+    "logged_in": true,
+    "responses": [
+      {
+        "method": "GET",
+        "path": "/v1/iot-service/api/user/task/1114566547",
+        "status": 200,
+        "resp_len": 1004
+      },
+      {
+        "method": "GET",
+        "path": "/v1/user-service/user/ticket",
+        "status": 200,
+        "resp_len": 38
+      },
+      {
+        "method": "POST",
+        "path": "/v1/user-service/my/ticket/{{ticket}}",
+        "status": 200,
+        "resp_len": 0
+      },
+      {
+        "method": "GET",
+        "path": "/v1/comment-service/rating/inst/390100",
+        "status": 404,
+        "resp_len": 69
+      },
+      {
+        "method": "GET",
+        "path": "/v1/design-user-service/my/preference",
+        "status": 200,
+        "resp_len": 3200
+      },
+      {
+        "method": "GET",
+        "path": "/v1/design-service/my/design/recommend",
+        "status": 200,
+        "resp_len": 22129
+      }
+    ]
+  },
+  "identity_block": {
+    "order": [
+      "Host",
+      "User-Agent",
+      "Authorization",
+      "X-BBL-Agent-OS-Type",
+      "X-BBL-Agent-Version",
+      "X-BBL-Client-Name",
+      "X-BBL-Client-Type",
+      "X-BBL-Client-Version",
+      "X-BBL-Device-ID",
+      "X-BBL-Executable-info",
+      "X-BBL-Language",
+      "X-BBL-OS-Type",
+      "X-BBL-OS-Version",
+      "accept",
+      "Content-Type"
+    ],
+    "values": {
+      "Host": "api.bambulab.com",
+      "User-Agent": "bambu_network_agent/02.09.02.50",
+      "Authorization": "<dynamic:Bearer access_token>",
+      "X-BBL-Agent-OS-Type": "windows",
+      "X-BBL-Agent-Version": "02.09.02.50",
+      "X-BBL-Client-Name": "BambuStudio",
+      "X-BBL-Client-Type": "slicer",
+      "X-BBL-Client-Version": "02.09.02.65",
+      "X-BBL-Device-ID": "<dynamic:install-uuid>",
+      "X-BBL-Executable-info": "{\"cert_end_date\":\"null\",\"cert_start_date\":\"null\",\"hash_value\":\"null\",\"issue_name\":\"null\",\"serial_number\":\"null\",\"sign_date\":\"null\",\"subject_name\":\"null\",\"timezone\":\"<dynamic:timezone>\",\"verify_result\":\"-2\"}",
+      "X-BBL-Language": "en-US",
+      "X-BBL-OS-Type": "windows",
+      "X-BBL-OS-Version": "10.0.26300",
+      "accept": "application/json",
+      "Content-Type": "application/json"
+    }
+  },
+  "vars": {
+    "id_1": {
+      "kind": "input",
+      "example": "1114566547"
+    },
+    "id_4": {
+      "kind": "input",
+      "example": "390100"
+    }
+  },
+  "steps": [
+    {
+      "seq": 1,
+      "id": "v1_iot_service_api_user_task_1114566547_1",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/iot-service/api/user/task/{{id_1}}",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "seq": 2,
+      "id": "v1_user_service_user_ticket_2",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/user-service/user/ticket",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "seq": 3,
+      "id": "v1_user_service_my_ticket_ticket__3",
+      "protocol": "http",
+      "request": {
+        "method": "POST",
+        "host": "api.bambulab.com",
+        "path": "/v1/user-service/my/ticket/{{ticket}}",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": true,
+          "authorization": true
+        },
+        "body_json": {
+          "ticket": "{{ticket}}"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "seq": 4,
+      "id": "v1_comment_service_rating_inst_390100_4",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/comment-service/rating/inst/{{id_4}}",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "seq": 5,
+      "id": "v1_design_user_service_my_preference_5",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/design-user-service/my/preference",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "seq": 6,
+      "id": "v1_design_service_my_design_recommend_6",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/design-service/my/design/recommend",
+        "query": {
+          "seed": "0",
+          "limit": "10"
+        },
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}
