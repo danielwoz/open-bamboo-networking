@@ -477,7 +477,7 @@ if(WIN32)
     # plugin itself also calls Winsock directly (sockets, WSAPoll) through
     # src/os_compat.cpp.
     target_link_libraries(bambu_networking PRIVATE
-        ws2_32 crypt32 secur32 bcrypt iphlpapi)
+        ws2_32 crypt32 secur32 bcrypt iphlpapi wintrust)
 endif()
 
 # Output filename:
@@ -896,8 +896,9 @@ if(OBN_BUILD_TESTS)
     endif()
     add_test(NAME cover_cache COMMAND cover_cache_test)
 
-    # Stock Windows cloud identity under stock_parity: header order on Bambu
-    # hosts and no X-BBL-Executable-Env.
+    # Stock Windows cloud identity under stock_parity: header order,
+    # X-BBL-Executable-info shape (and the real Authenticode result of the
+    # unsigned test binary on Windows) and the app-cert application id.
     add_executable(stock_identity_test tests/stock_identity_test.cpp
         src/http_client.cpp
         src/stock_identity.cpp
@@ -913,7 +914,7 @@ if(OBN_BUILD_TESTS)
     target_link_libraries(stock_identity_test PRIVATE obn_curl_iface OpenSSL::SSL OpenSSL::Crypto)
     if(WIN32)
         target_link_libraries(stock_identity_test PRIVATE
-            ws2_32 crypt32 secur32 bcrypt iphlpapi)
+            ws2_32 crypt32 secur32 bcrypt iphlpapi wintrust)
     endif()
     add_test(NAME stock_identity COMMAND stock_identity_test)
 endif()

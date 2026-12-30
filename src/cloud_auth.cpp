@@ -4,6 +4,7 @@
 #include "obn/http_client.hpp"
 #include "obn/json_lite.hpp"
 #include "obn/log.hpp"
+#include "obn/stock_identity.hpp"
 
 #include <cstdio>
 #include <map>
@@ -123,7 +124,7 @@ std::string os_version()
 #endif
 }
 
-const char* executable_info()
+std::string executable_info()
 {
 #if defined(__linux__)
     // Stock Linux plugin describes the host executable it was loaded into.
@@ -141,8 +142,16 @@ const char* executable_info()
                ",\"verify_result\":\"-232\"}";
         return out;
     }();
-    return info.c_str();
+    return info;
 #else
+#  if defined(_WIN32)
+    // Stock Windows reports the Authenticode result of the host .exe and
+    // BambuStudio.dll (research/06.06-cloud-rest.md#x-bbl-executable-info).
+    if (obn::config::current().stock_parity) {
+        const std::string real = obn::stock_identity::host_executable_info();
+        if (!real.empty()) return real;
+    }
+#  endif
     // Non-Linux: the minimal accepted form without vendor code-signing data.
     return R"({"verify_result":"0"})";
 #endif

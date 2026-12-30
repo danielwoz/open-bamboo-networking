@@ -1,13 +1,16 @@
 // Stock Windows cloud identity rules (obn::stock_identity and
 // http::build_headers): header order and X-BBL-Executable-Env absence on
-// Bambu hosts, X-BBL-Language passthrough and the app-cert application id
-// selection.
+// Bambu hosts, X-BBL-Language passthrough, X-BBL-Executable-info document
+// shape and the app-cert application id selection.
 
 #include "obn/cloud_auth.hpp"
+#include "obn/config.hpp"
 #include "obn/http_client.hpp"
+#include "obn/json_lite.hpp"
 #include "obn/stock_identity.hpp"
 
 #include <cstdio>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -110,6 +113,68 @@ static void test_build_headers_bambu_host()
     CHECK(obn::http::build_headers(s3, true) == obn::http::build_headers(s3, false));
 }
 
+static void test_executable_info_shape()
+{
+    using obn::stock_identity::HostTrust;
+    using obn::stock_identity::format_executable_info;
+
+    HostTrust unsigned_host;
+    const std::string tz = "2026-12-28 01:56:15 UTC+08:00 (Test Standard Time)";
+    CHECK(format_executable_info(unsigned_host, tz) ==
+          "{\"cert_end_date\":\"null\",\"cert_start_date\":\"null\",\"hash_value\":\"null\","
+          "\"issue_name\":\"null\",\"serial_number\":\"null\",\"sign_date\":\"null\","
+          "\"subject_name\":\"null\",\"timezone\":\"" + tz + "\",\"verify_result\":\"-2\"}");
+
+    HostTrust exe_only;
+    exe_only.exe_trusted = true;
+    exe_only.exe_signer = {"2030-01-02", "2025-01-02", "00112233445566778899aabbccddeeff00112233",
+                           "Example Issuer CA", "0a0b0c", "2026-01-02T03:04:05Z", "Example Signer"};
+    CHECK(format_executable_info(exe_only, "unused") ==
+          "{\"cert_end_date\":\"2030-01-02\",\"cert_start_date\":\"2025-01-02\",\"dll_result\":\"-2\","
+          "\"hash_value\":\"00112233445566778899aabbccddeeff00112233\",\"issue_name\":\"Example Issuer CA\","
+          "\"serial_number\":\"0a0b0c\",\"sign_date\":\"2026-01-02T03:04:05Z\","
+          "\"subject_name\":\"Example Signer\",\"verify_result\":\"-32\"}");
+
+    HostTrust both = exe_only;
+    both.dll_trusted = true;
+    const std::string s = format_executable_info(both, "unused");
+    CHECK(s.find("dll_result") == std::string::npos);
+    CHECK(s.find("timezone") == std::string::npos);
+    CHECK(s.find("\"verify_result\":\"0\"") != std::string::npos);
+
+    // Names needing JSON escapes stay valid JSON.
+    HostTrust quoted = both;
+    quoted.exe_signer.subject_name = "A \"quoted\" name";
+    CHECK(obn::json::parse(format_executable_info(quoted, "")).has_value());
+}
+
+static void test_host_executable_info()
+{
+#if defined(_WIN32)
+    // This test binary is not Authenticode-signed: the stock result for an
+    // unsigned host is verify_result -2 with null certificate fields and the
+    // local timezone.
+    const std::string info = obn::stock_identity::host_executable_info();
+    auto v = obn::json::parse(info);
+    CHECK(v.has_value());
+    if (v) {
+        CHECK(v->find("verify_result").as_string() == "-2");
+        CHECK(v->find("subject_name").as_string() == "null");
+        CHECK(v->find("hash_value").as_string() == "null");
+        CHECK(std::regex_search(v->find("timezone").as_string(),
+                                std::regex("^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d UTC[+-]\\d\\d:\\d\\d")));
+    }
+    CHECK(obn::stock_identity::windows_parity() == obn::config::current().stock_parity);
+    if (obn::config::current().stock_parity)
+        CHECK(obn::cloud::executable_info() == info);
+    else
+        CHECK(obn::cloud::executable_info() == "{\"verify_result\":\"0\"}");
+#else
+    CHECK(obn::stock_identity::host_executable_info().empty());
+    CHECK(!obn::stock_identity::windows_parity());
+#endif
+}
+
 static void test_windows_app_cert_id()
 {
 #ifdef OBN_WINDOWS_APP_CERT_ID
@@ -123,6 +188,8 @@ int main()
 {
     test_header_order();
     test_build_headers_bambu_host();
+    test_executable_info_shape();
+    test_host_executable_info();
     test_windows_app_cert_id();
     if (g_fail) {
         std::fprintf(stderr, "stock_identity_test: %d failure(s)\n", g_fail);
