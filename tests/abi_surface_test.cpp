@@ -19,7 +19,8 @@
 
 #include "obn/bambu_networking.hpp"
 
-#include <arpa/inet.h>
+#include "test_net_compat.hpp"   // POSIX sockets or Winsock2
+
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -29,13 +30,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
-#include <poll.h>
 #include <set>
 #include <sstream>
 #include <string>
@@ -43,9 +42,6 @@
 #include <utility>
 #include <vector>
 
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 // Mirror of BambuStudio ProjectTask.hpp::BBLModelTask, which is not part of
 // the public header but appears in bambu_network_get_subtask's signature.
@@ -512,20 +508,20 @@ class ClosedLoopbackPort {
 public:
     ClosedLoopbackPort()
     {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        fd_ = testnet::open_socket(AF_INET, SOCK_STREAM, 0);
         if (fd_ < 0) return;
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port        = 0;
         if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-            ::close(fd_);
+            testnet::close_socket(fd_);
             fd_ = -1;
             return;
         }
         socklen_t len = sizeof addr;
         if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-            ::close(fd_);
+            testnet::close_socket(fd_);
             fd_ = -1;
             return;
         }
@@ -533,7 +529,7 @@ public:
     }
     ~ClosedLoopbackPort()
     {
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
     }
     ClosedLoopbackPort(const ClosedLoopbackPort&)            = delete;
     ClosedLoopbackPort& operator=(const ClosedLoopbackPort&) = delete;
@@ -546,10 +542,9 @@ private:
 
 static bool loopback_port_open(int port, int timeout_ms)
 {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int fd = testnet::open_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    testnet::set_nonblocking(fd);
 
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
@@ -560,9 +555,9 @@ static bool loopback_port_open(int port, int timeout_ms)
     const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
     if (rc == 0) {
         open = true;
-    } else if (errno == EINPROGRESS) {
-        pollfd pfd{fd, POLLOUT, 0};
-        const int pr = ::poll(&pfd, 1, timeout_ms);
+    } else if (testnet::connect_in_progress()) {
+        testnet::pollfd_t pfd{fd, POLLOUT, 0};
+        const int pr = testnet::poll_fds(&pfd, 1, timeout_ms);
         if (pr > 0) {
             int err = 0;
             socklen_t elen = sizeof err;
@@ -573,7 +568,7 @@ static bool loopback_port_open(int port, int timeout_ms)
             }
         }
     }
-    ::close(fd);
+    testnet::close_socket(fd);
     return open;
 }
 
@@ -591,33 +586,33 @@ public:
 
     MockCloud()
     {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        fd_ = testnet::open_socket(AF_INET, SOCK_STREAM, 0);
         if (fd_ < 0) return;
         int one = 1;
-        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        testnet::set_opt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port        = 0;
         if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-            ::close(fd_);
+            testnet::close_socket(fd_);
             fd_ = -1;
             return;
         }
         socklen_t len = sizeof addr;
         if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-            ::close(fd_);
+            testnet::close_socket(fd_);
             fd_ = -1;
             return;
         }
         port_ = ntohs(addr.sin_port);
         if (::listen(fd_, 32) != 0) {
-            ::close(fd_);
+            testnet::close_socket(fd_);
             fd_ = -1;
             return;
         }
         timeval tv{0, 200000};
-        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        testnet::set_rcvtimeo(fd_, tv);
         th_ = std::thread([this] { loop(); });
     }
 
@@ -625,7 +620,7 @@ public:
     {
         stop_.store(true, std::memory_order_release);
         if (th_.joinable()) th_.join();
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
     }
 
     MockCloud(const MockCloud&)            = delete;
@@ -680,7 +675,7 @@ private:
         size_t off = 0;
         while (off < data.size()) {
             const ssize_t n =
-                ::send(fd, data.data() + off, data.size() - off, 0);
+                testnet::send_bytes(fd, data.data() + off, data.size() - off, 0);
             if (n <= 0) return;
             off += static_cast<size_t>(n);
         }
@@ -689,10 +684,10 @@ private:
     void loop()
     {
         while (!stop_.load(std::memory_order_acquire)) {
-            const int c = ::accept(fd_, nullptr, nullptr);
+            const int c = testnet::accept_socket(fd_);
             if (c < 0) continue;
             handle(c);
-            ::close(c);
+            testnet::close_socket(c);
         }
     }
 
@@ -701,7 +696,7 @@ private:
         std::string buf;
         while (buf.find("\r\n\r\n") == std::string::npos) {
             char tmp[4096];
-            const ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            const ssize_t n = testnet::recv_bytes(c, tmp, sizeof tmp, 0);
             if (n <= 0) break;
             buf.append(tmp, static_cast<size_t>(n));
         }
@@ -750,7 +745,7 @@ private:
         }
         while (body.size() < content_length) {
             char tmp[4096];
-            const ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            const ssize_t n = testnet::recv_bytes(c, tmp, sizeof tmp, 0);
             if (n <= 0) break;
             body.append(tmp, static_cast<size_t>(n));
         }
@@ -1022,7 +1017,6 @@ static void remove_dir(const std::string& dir)
     std::filesystem::remove_all(dir, ec);
 }
 
-#if !defined(_WIN32)
 // Minimal one-shot TCP :3000 server for the bind flow: reads one framed JSON
 // request, writes the pre-encoded response frames, then closes.
 class BindTcpServer {
@@ -1030,32 +1024,32 @@ public:
     explicit BindTcpServer(std::vector<std::string> replies)
         : replies_(std::move(replies))
     {
-        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        fd_ = testnet::open_socket(AF_INET, SOCK_STREAM, 0);
         if (fd_ < 0) return;
         int one = 1;
-        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        testnet::set_opt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         a.sin_port = htons(3000);
         if (::bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 ||
             ::listen(fd_, 4) != 0) {
-            ::close(fd_);
+            testnet::close_socket(fd_);
             fd_ = -1;
             return;
         }
         th_ = std::thread([this] {
             int c = -1;
             for (int i = 0; i < 50 && !stop_.load(); ++i) {
-                pollfd p{fd_, POLLIN, 0};
-                if (::poll(&p, 1, 60) > 0) {
-                    c = ::accept(fd_, nullptr, nullptr);
+                testnet::pollfd_t p{fd_, POLLIN, 0};
+                if (testnet::poll_fds(&p, 1, 60) > 0) {
+                    c = testnet::accept_socket(fd_);
                     if (c >= 0) break;
                 }
             }
             if (c < 0) return;
             handle(c);
-            ::close(c);
+            testnet::close_socket(c);
         });
     }
     ~BindTcpServer()
@@ -1063,7 +1057,7 @@ public:
         stop_.store(true);
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
         if (th_.joinable()) th_.join();
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
     }
     bool ok() const { return fd_ >= 0; }
 
@@ -1083,9 +1077,9 @@ private:
     {
         std::size_t off = 0;
         while (off < n) {
-            pollfd p{fd, POLLIN, 0};
-            if (::poll(&p, 1, ms) <= 0) return false;
-            const ssize_t r = ::recv(fd, buf + off, n - off, 0);
+            testnet::pollfd_t p{fd, POLLIN, 0};
+            if (testnet::poll_fds(&p, 1, ms) <= 0) return false;
+            const ssize_t r = testnet::recv_bytes(fd, buf + off, n - off, 0);
             if (r <= 0) return false;
             off += static_cast<std::size_t>(r);
         }
@@ -1105,7 +1099,7 @@ private:
             std::string f = frame(r);
             std::size_t off = 0;
             while (off < f.size()) {
-                const ssize_t n = ::send(c, f.data() + off, f.size() - off, 0);
+                const ssize_t n = testnet::send_bytes(c, f.data() + off, f.size() - off, 0);
                 if (n <= 0) return;
                 off += static_cast<std::size_t>(n);
             }
@@ -1117,7 +1111,6 @@ private:
     std::thread th_;
     std::atomic<bool> stop_{false};
 };
-#endif
 
 static void test_alt_http_error_paths(MockCloud& mock, const std::string& host,
                                       const std::string& web_host, int closed_port)
@@ -2633,7 +2626,10 @@ static void test_alt_filament_paths(MockCloud& mock, const std::string& host,
 
 int main()
 {
+#ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
+#endif
+    testnet::winsock_ready();
 
     MockCloud mock;
     if (!mock.ok()) {
@@ -2651,7 +2647,7 @@ int main()
 
     const std::string dir =
         (std::filesystem::temp_directory_path() /
-         ("obn_abi_surface_" + std::to_string(::getpid()) + "_" +
+         ("obn_abi_surface_" + std::to_string(testnet::process_id()) + "_" +
           std::to_string(std::chrono::steady_clock::now()
                              .time_since_epoch()
                              .count())))
