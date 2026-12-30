@@ -410,6 +410,7 @@ add_library(bambu_networking SHARED
     src/cover_server.cpp
     src/ftps.cpp
     src/http_client.cpp
+    src/stock_identity.cpp
     src/json_lite.cpp
     src/print_params_ftp_prefs.cpp
     src/lan_session.cpp
@@ -882,6 +883,27 @@ if(OBN_BUILD_TESTS)
         target_link_libraries(cover_cache_test PRIVATE ws2_32)
     endif()
     add_test(NAME cover_cache COMMAND cover_cache_test)
+
+    # Stock Windows cloud identity under stock_parity: header order on Bambu
+    # hosts and no X-BBL-Executable-Env.
+    add_executable(stock_identity_test tests/stock_identity_test.cpp
+        src/http_client.cpp
+        src/stock_identity.cpp
+        src/config.cpp
+        src/cloud_auth.cpp
+        src/json_lite.cpp
+        src/lan_tls.cpp
+        src/log.cpp
+        src/os_compat.cpp)
+    target_include_directories(stock_identity_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(stock_identity_test PRIVATE
+        OBN_VERSION_STRING="${OBN_VERSION}")
+    target_link_libraries(stock_identity_test PRIVATE obn_curl_iface OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(stock_identity_test PRIVATE
+            ws2_32 crypt32 secur32 bcrypt iphlpapi)
+    endif()
+    add_test(NAME stock_identity COMMAND stock_identity_test)
 endif()
 if(OBN_BUILD_TESTS AND NOT WIN32)
 
@@ -967,12 +989,16 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
 
     add_executable(http_redact_test tests/http_redact_test.cpp
         src/http_client.cpp
+        src/stock_identity.cpp
+        src/config.cpp
+        src/json_lite.cpp
+        src/lan_tls.cpp
         src/log.cpp
         src/os_compat.cpp)
     target_include_directories(http_redact_test PRIVATE include ${OBN_GENERATED_DIR})
     target_compile_definitions(http_redact_test PRIVATE
         OBN_VERSION_STRING="${OBN_VERSION}")
-    target_link_libraries(http_redact_test PRIVATE obn_curl_iface)
+    target_link_libraries(http_redact_test PRIVATE obn_curl_iface OpenSSL::SSL OpenSSL::Crypto)
     add_test(NAME http_redact COMMAND http_redact_test)
 
     # Portable Annex-B → AVCC helper used by the macOS BambuPlayer adapter.
@@ -1017,6 +1043,7 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         src/cover_server.cpp
         src/ftps.cpp
         src/http_client.cpp
+        src/stock_identity.cpp
         src/json_lite.cpp
         src/lan_session.cpp
         src/lan_tls.cpp
@@ -1107,6 +1134,7 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         src/cover_server.cpp
         src/ftps.cpp
         src/http_client.cpp
+        src/stock_identity.cpp
         src/json_lite.cpp
         src/lan_session.cpp
         src/lan_tls.cpp
