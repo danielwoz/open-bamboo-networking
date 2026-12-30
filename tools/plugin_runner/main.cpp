@@ -61,10 +61,20 @@ std::string g_ephemeral_data_dir;
     std::cout.flush();
     if (g_log_file) g_log_file.flush();
     if (!g_ephemeral_data_dir.empty()) {
+#ifdef _WIN32
+        std::string cmd = "rmdir /s /q \"" + g_ephemeral_data_dir + "\" >nul 2>nul";
+#else
         std::string cmd = "rm -rf -- '" + g_ephemeral_data_dir + "'";
+#endif
         int rc = std::system(cmd.c_str());
         (void)rc;
     }
+#ifdef _WIN32
+    // TerminateProcess skips DLL_PROCESS_DETACH: the plugin's static
+    // destructors would otherwise run against its live worker threads and
+    // fail fast (0xC0000409) after the logs were written.
+    ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(code));
+#endif
     std::_Exit(code);
 }
 
@@ -769,6 +779,10 @@ CliArgs parse_cli(int argc, char** argv)
 
 std::string default_cache_dir()
 {
+#ifdef _WIN32
+    if (const char* la = std::getenv("LOCALAPPDATA"); la && *la)
+        return std::string(la) + "\\obn-plugin-runner";
+#endif
     const char* xdg = std::getenv("XDG_CACHE_HOME");
     if (xdg && *xdg) return std::string(xdg) + "/obn-plugin-runner";
     const char* home = std::getenv("HOME");
@@ -814,7 +828,11 @@ struct Tmpdir {
   private:
     void wipe() {
         if (!keep && !path.empty()) {
+#ifdef _WIN32
+            std::string cmd = "rmdir /s /q \"" + path + "\" >nul 2>nul";
+#else
             std::string cmd = "rm -rf -- '" + path + "'";
+#endif
             int rc = std::system(cmd.c_str());
             (void)rc;
         }
@@ -823,7 +841,16 @@ struct Tmpdir {
 
 Tmpdir make_tmpdir(bool keep)
 {
+#ifdef _WIN32
+    char tmpl[MAX_PATH + 32] = {0};
+    {
+        char base[MAX_PATH] = {0};
+        ::GetTempPathA(MAX_PATH, base);
+        std::snprintf(tmpl, sizeof tmpl, "%sobn-plugin-runner-XXXXXX", base);
+    }
+#else
     char tmpl[] = "/tmp/obn-plugin-runner-XXXXXX";
+#endif
     if (!mkdtemp(tmpl)) {
         throw std::runtime_error(std::string("mkdtemp failed: ") + std::strerror(errno));
     }
