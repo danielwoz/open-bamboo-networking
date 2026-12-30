@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace obn::http {
@@ -54,6 +55,10 @@ struct Request {
 
 // Process-wide libcurl init (idempotent). Safe to call repeatedly.
 void global_init();
+
+// The header lines perform() sends for `req`, in wire order: the request's
+// own headers plus the defaults (User-Agent, accept, Content-Type for bodies).
+std::vector<std::pair<std::string, std::string>> build_headers(const Request& req);
 
 // Execute the request and return the response. Never throws.
 Response perform(const Request& req);
