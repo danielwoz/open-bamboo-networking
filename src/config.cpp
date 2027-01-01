@@ -115,6 +115,8 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
     else if (key == "slicer_key_pem")               out.slicer_key_pem = val;
     else if (key == "slicer_cert_pem")             out.slicer_cert_pem = val;
     else if (key == "slicer_crl_pem")              out.slicer_crl_pem = val;
+    else if (key == "app_identity")                out.app_identity = val;
+    else if (key == "server_wrap_key_pem")         out.server_wrap_key_pem = val;
     else if (key == "client_name")                 out.client_name = val;
     else if (key == "os_override")                 out.os_override = val;
     else if (key == "bambusource_log_level")       out.bambusource_log_level = val;

@@ -131,6 +131,19 @@ struct Settings {
     std::string slicer_cert_pem;
     std::string slicer_crl_pem;
 
+    // Legacy get_app_cert fetch (src/app_cert.cpp), disabled by default:
+    // current stock plugins retrieve the application certificate from the
+    // /status endpoint instead (src/cloud_auth.cpp). When both of these are set
+    // the plugin can also fetch the shared application certificate from the
+    // cloud /cert?aes256= endpoint.
+    //   app_identity         the application-identity string that request needs
+    //                        (also from BBL_APP_IDENTITY)
+    //   server_wrap_key_pem  RSA public key (PEM) the cloud unwraps the
+    //                        ephemeral key with (also from
+    //                        BBL_SERVER_WRAP_KEY_PEM); empty disables the fetch
+    std::string app_identity;
+    std::string server_wrap_key_pem;
+
     // Value sent in the `X-BBL-Client-Name` HTTP header on cloud REST calls.
     // The MakerWorld `POST /my/task` endpoint authorizes access to the
     // uploaded print content ONLY for the stock client name "BambuStudio";

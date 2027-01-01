@@ -238,6 +238,16 @@ slicer_key_pem =
 
 slicer_crl_pem =
 
+# Legacy shared application-certificate fetch (get_app_cert), off by default:
+# current stock plugins obtain the certificate from the /status endpoint
+# instead. Set both of these to enable the /cert?aes256= fetch and the
+# application-key signing of cloud create_task. Left empty, neither is used.
+#   app_identity        the application-identity string the request needs
+#   server_wrap_key_pem  RSA public key (PEM, on one line with \n escapes, or
+#                        via the BBL_SERVER_WRAP_KEY_PEM environment variable)
+app_identity =
+server_wrap_key_pem =
+
 # Name this plugin sends as the client identity on cloud API calls.
 # Starting a cloud print / print history record is only accepted by
 # Bambu when this matches the official slicer name "BambuStudio".
