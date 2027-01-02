@@ -1248,6 +1248,24 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     )
     add_test(NAME abi_ft COMMAND abi_ft_test)
 
+    # Local cover HTTP server tests: status codes, HEAD/GET, path validation.
+    add_executable(cover_server_test tests/cover_server_test.cpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(cover_server_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(cover_server_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(cover_server_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+    )
+    add_test(NAME cover_server COMMAND cover_server_test)
+
     # In-process tests for obn::Agent itself: SSDP bind-detect lookup,
     # firmware JSON rendering, synthetic subtask ids, selected-printer memory
     # from issue #78 and cloud callback registration. No printer is contacted,
