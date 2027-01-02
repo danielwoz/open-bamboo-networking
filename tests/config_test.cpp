@@ -151,6 +151,10 @@ static int test_truthy()
     CHECK(obn::config::truthy("NO") == false);
     CHECK(obn::config::truthy("junk") == false);
     CHECK(obn::config::truthy("junk", true) == true);
+    CHECK(obn::config::truthy("on") == true);
+    CHECK(obn::config::truthy("ON") == true);
+    CHECK(obn::config::truthy("off") == false);
+    CHECK(obn::config::truthy("OFF") == false);
     return 0;
 }
 
@@ -261,6 +265,37 @@ static int test_cloud_mqtt_port_bounds()
     return 0;
 }
 
+static int test_invalid_bool_keeps_defaults()
+{
+    const fs::path dir = make_temp_dir();
+    write_conf(dir,
+               "lan_tls_skip_verify = on\n"
+               "block_cloud = off\n"
+               "cloud_pushall_on_connect = off\n"
+               "mqtt_keep_connection = no\n"
+               "force_ftps = junk\n");
+    auto cfg = obn::config::load_or_create(dir.string());
+    CHECK(cfg.lan_tls_skip_verify == true);
+    CHECK(cfg.block_cloud == false);
+    CHECK(cfg.cloud_pushall_on_connect == false);
+    CHECK(cfg.mqtt_keep_connection == false);
+    CHECK(cfg.force_ftps == false);
+
+    // Unrecognised values keep each key's current/default state instead of
+    // silently flipping default-true options off.
+    write_conf(dir,
+               "block_cloud = junk\n"
+               "cloud_pushall_on_connect = junk\n"
+               "mqtt_keep_connection = junk\n"
+               "patch_mqtt_home_flag = junk\n");
+    cfg = obn::config::load_or_create(dir.string());
+    CHECK(cfg.block_cloud == true);
+    CHECK(cfg.cloud_pushall_on_connect == true);
+    CHECK(cfg.mqtt_keep_connection == true);
+    CHECK(cfg.patch_mqtt_home_flag == false);
+    return 0;
+}
+
 int main()
 {
     if (test_parse_keys() != 0) return 1;
@@ -273,6 +308,7 @@ int main()
     if (test_new_keys_defaults() != 0) return 1;
     if (test_load_if_exists() != 0) return 1;
     if (test_cloud_mqtt_port_bounds() != 0) return 1;
+    if (test_invalid_bool_keeps_defaults() != 0) return 1;
 
     {
         const fs::path dir = make_temp_dir();
