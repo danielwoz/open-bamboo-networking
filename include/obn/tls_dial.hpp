@@ -21,11 +21,22 @@ const char* last_error();
 
 SSL_CTX* shared_ctx();
 
-obn::os::socket_t dial(const std::string& host, int port, int timeout_ms);
+// `timeout_ms > 0` bounds the whole TCP connect; `timed_out` (optional) is
+// set true only when that deadline expired, false for a refusal or other
+// immediate socket error.
+obn::os::socket_t dial(const std::string& host, int port, int timeout_ms,
+                       bool* timed_out = nullptr);
 
+// `timeout_ms > 0` bounds TCP connect plus the TLS handshake together: the
+// handshake runs on a non-blocking socket and polls against one absolute
+// deadline, because blocking SSL_connect() retries EAGAIN from SO_RCVTIMEO
+// internally and can wait indefinitely for a peer that accepts TCP and
+// stalls. `timed_out` (optional) distinguishes deadline expiry from other
+// failures (refused connect, TLS alert, certificate mismatch).
 int dial_tls(const std::string& host, int port, int timeout_ms,
              obn::os::socket_t* out_fd, SSL** out_ssl,
-             const char* expected_serial = nullptr);
+             const char* expected_serial = nullptr,
+             bool* timed_out = nullptr);
 
 void close_tls(obn::os::socket_t* fd, SSL** ssl);
 

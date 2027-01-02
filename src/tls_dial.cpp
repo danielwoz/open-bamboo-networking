@@ -184,8 +184,10 @@ SSL_CTX* shared_ctx()
 // wait for writability until `deadline`, then restore blocking mode — the
 // TLS I/O after this relies on blocking sockets + SO_*TIMEO.
 bool connect_addr(obn::os::socket_t fd, const addrinfo* ai, int timeout_ms,
-                  const std::chrono::steady_clock::time_point& deadline)
+                  const std::chrono::steady_clock::time_point& deadline,
+                  bool* timed_out = nullptr)
 {
+    if (timed_out) *timed_out = false;
     auto blocking_restore = [fd]() {
 #if defined(_WIN32)
         u_long nb = 0;
@@ -233,7 +235,10 @@ bool connect_addr(obn::os::socket_t fd, const addrinfo* ai, int timeout_ms,
     bool ok = false;
     for (;;) {
         const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) break;
+        if (now >= deadline) {
+            if (timed_out) *timed_out = true;
+            break;
+        }
         auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
                           deadline - now).count();
         if (remain < 1) remain = 1;
@@ -252,7 +257,10 @@ bool connect_addr(obn::os::socket_t fd, const addrinfo* ai, int timeout_ms,
         tv.tv_usec = static_cast<long>((remain % 1000) * 1000);
         const int sel = ::select(static_cast<int>(fd) + 1, nullptr, &wr,
                                  &ex, &tv);
-        if (sel == 0) break; // deadline hit
+        if (sel == 0) { // deadline hit
+            if (timed_out) *timed_out = true;
+            break;
+        }
         if (sel < 0) {
 #if defined(_WIN32)
             if (WSAGetLastError() == WSAEINTR) continue;
@@ -279,8 +287,10 @@ bool connect_addr(obn::os::socket_t fd, const addrinfo* ai, int timeout_ms,
     return ok;
 }
 
-obn::os::socket_t dial(const std::string& host, int port, int timeout_ms)
+obn::os::socket_t dial(const std::string& host, int port, int timeout_ms,
+                       bool* timed_out)
 {
+    if (timed_out) *timed_out = false;
     init_once();
 
     addrinfo hints{};
@@ -290,15 +300,22 @@ obn::os::socket_t dial(const std::string& host, int port, int timeout_ms)
     addrinfo* res = nullptr;
     char port_s[16];
     std::snprintf(port_s, sizeof(port_s), "%d", port);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
     int gai = ::getaddrinfo(host.c_str(), port_s, &hints, &res);
     if (gai != 0 || !res) {
         set_error(gai_strerror_portable(gai));
         return obn::os::kInvalidSocket;
     }
+    if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
+        if (timed_out) *timed_out = true;
+        freeaddrinfo(res);
+        set_error("connect timed out");
+        return obn::os::kInvalidSocket;
+    }
 
     obn::os::socket_t fd = obn::os::kInvalidSocket;
-    auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(timeout_ms);
+    bool any_timeout = false;
     for (auto* ai = res; ai; ai = ai->ai_next) {
         auto raw = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         fd = static_cast<obn::os::socket_t>(raw);
@@ -313,32 +330,47 @@ obn::os::socket_t dial(const std::string& host, int port, int timeout_ms)
         BOOL one_b = TRUE;
         ::setsockopt(static_cast<SOCKET>(fd), IPPROTO_TCP, TCP_NODELAY,
                      reinterpret_cast<const char*>(&one_b), sizeof(one_b));
-        if (connect_addr(fd, ai, timeout_ms, deadline)) break;
+        bool addr_timeout = false;
+        if (connect_addr(fd, ai, timeout_ms, deadline, &addr_timeout)) break;
+        if (addr_timeout) any_timeout = true;
 #else
         timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        if (connect_addr(fd, ai, timeout_ms, deadline)) break;
+        bool addr_timeout = false;
+        if (connect_addr(fd, ai, timeout_ms, deadline, &addr_timeout)) break;
+        if (addr_timeout) any_timeout = true;
 #endif
         obn::os::close_socket(fd);
         fd = obn::os::kInvalidSocket;
-        if (std::chrono::steady_clock::now() > deadline) break;
+        if (timeout_ms > 0 && std::chrono::steady_clock::now() > deadline) break;
     }
     freeaddrinfo(res);
-    if (!obn::os::socket_valid(fd)) set_error("connect failed");
+    if (!obn::os::socket_valid(fd)) {
+        if (any_timeout) {
+            if (timed_out) *timed_out = true;
+            set_error("connect timed out");
+        } else {
+            set_error("connect failed");
+        }
+    }
     return fd;
 }
 
 int dial_tls(const std::string& host, int port, int timeout_ms,
              obn::os::socket_t* out_fd, SSL** out_ssl,
-             const char* expected_serial)
+             const char* expected_serial, bool* timed_out)
 {
+    if (timed_out) *timed_out = false;
     *out_fd  = obn::os::kInvalidSocket;
     *out_ssl = nullptr;
 
     init_once();
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
 
     const bool want_verify = !obn::lan_tls::skip_verify_from_env()
                            && !obn::config::current().lan_tls_skip_verify;
@@ -397,8 +429,23 @@ int dial_tls(const std::string& host, int port, int timeout_ms,
         }
     }
 
-    obn::os::socket_t fd = dial(host, port, timeout_ms);
+    int dial_budget_ms = timeout_ms;
+    if (timeout_ms > 0) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+            if (timed_out) *timed_out = true;
+            set_error("connect timed out");
+            if (owned_ctx) SSL_CTX_free(ctx);
+            return -1;
+        }
+        dial_budget_ms = static_cast<int>(left);
+    }
+
+    bool dial_timeout = false;
+    obn::os::socket_t fd = dial(host, port, dial_budget_ms, &dial_timeout);
     if (!obn::os::socket_valid(fd)) {
+        if (dial_timeout && timed_out) *timed_out = true;
         if (owned_ctx) SSL_CTX_free(ctx);
         return -1;
     }
@@ -414,12 +461,81 @@ int dial_tls(const std::string& host, int port, int timeout_ms,
     const char* sni = want_verify ? serial_str.c_str() : host.c_str();
     SSL_set_fd(ssl, static_cast<int>(fd));
     SSL_set_tlsext_host_name(ssl, sni);
-    if (SSL_connect(ssl) != 1) {
-        store_openssl_error("SSL_connect");
-        SSL_free(ssl);
-        obn::os::close_socket(fd);
-        if (owned_ctx) SSL_CTX_free(ctx);
-        return -1;
+
+    if (timeout_ms <= 0) {
+        if (SSL_connect(ssl) != 1) {
+            store_openssl_error("SSL_connect");
+            SSL_free(ssl);
+            obn::os::close_socket(fd);
+            if (owned_ctx) SSL_CTX_free(ctx);
+            return -1;
+        }
+    } else {
+        // Blocking SSL_connect() treats SO_RCVTIMEO expiry as a retry and
+        // keeps waiting inside the handshake; poll on a non-blocking socket
+        // against the absolute deadline so a stalled peer cannot hold this
+        // call past `timeout_ms`.
+        if (obn::os::set_nonblocking(fd) != 0) {
+            set_error("TLS handshake: non-blocking mode failed");
+            SSL_free(ssl);
+            obn::os::close_socket(fd);
+            if (owned_ctx) SSL_CTX_free(ctx);
+            return -1;
+        }
+        int hs = -1;
+        for (;;) {
+            const int rc = SSL_connect(ssl);
+            if (rc == 1) {
+                hs = 0;
+                break;
+            }
+            const int err = SSL_get_error(ssl, rc);
+            short want = 0;
+            if (err == SSL_ERROR_WANT_READ) {
+                want = obn::net::poll_event::in;
+            } else if (err == SSL_ERROR_WANT_WRITE) {
+                want = obn::net::poll_event::out;
+            } else {
+                store_openssl_error("SSL_connect");
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                if (timed_out) *timed_out = true;
+                set_error("TLS handshake timed out");
+                hs = -2;
+                break;
+            }
+            long left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - now).count();
+            if (left_ms > 1000) left_ms = 1000;
+            if (left_ms < 1) left_ms = 1;
+            short revents = 0;
+            const int pr = obn::os::poll_one(fd, want,
+                                             static_cast<int>(left_ms), &revents);
+            if (pr < 0) {
+#if defined(_WIN32)
+                if (WSAGetLastError() == WSAEINTR) continue;
+#else
+                if (errno == EINTR) continue;
+#endif
+                set_error("TLS handshake poll failed");
+                break;
+            }
+        }
+        if (hs != 0) {
+            SSL_free(ssl);
+            obn::os::close_socket(fd);
+            if (owned_ctx) SSL_CTX_free(ctx);
+            return -1;
+        }
+        if (obn::os::set_blocking(fd) != 0) {
+            set_error("TLS handshake: restoring blocking mode failed");
+            SSL_free(ssl);
+            obn::os::close_socket(fd);
+            if (owned_ctx) SSL_CTX_free(ctx);
+            return -1;
+        }
     }
 
     if (want_verify && !verify_peer_cn(ssl, serial_str.c_str())) {
