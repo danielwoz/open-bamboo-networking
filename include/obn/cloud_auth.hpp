@@ -72,11 +72,11 @@ const char* os_type();
 // (X-BBL-OS-Version is not checked by the cloud). Empty if it cannot be read.
 std::string os_version();
 
-// X-BBL-Executable-info value. Always {"verify_result":"0"}: the cloud accepts
-// a verify_result that is a non-negative integer string and ignores every other
-// field as long as no non-stock serial_number is present, so sending no
-// serial_number is accepted on every leaf and platform
-// (research/06.06-cloud-rest.md#x-bbl-executable-info).
+// X-BBL-Executable-info value. On Linux the stock plugin describes the host
+// executable (app_path from /proc/self/exe, reason "caller PC not inside main
+// module mapping", verify_result "-232", as captured from the stock Linux
+// plugin); other platforms keep the minimal {"verify_result":"0"} form.
+// research/06.06-cloud-rest.md#x-bbl-executable-info
 const char* executable_info();
 
 // X-BBL-Client-ID: slicer:<user_id>:<4 lowercase hex>. The suffix is random

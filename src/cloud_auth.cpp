@@ -17,6 +17,7 @@
 #  include <sys/utsname.h>
 #else
 #  include <sys/utsname.h>
+#  include <unistd.h>
 #endif
 
 namespace obn::cloud {
@@ -124,12 +125,27 @@ std::string os_version()
 
 const char* executable_info()
 {
-    // The cloud accepts a verify_result that is a non-negative integer string
-    // and rejects a serial_number that is not the stock one, so the minimal
-    // value that passes on every leaf and platform is a bare verify_result
-    // with no serial_number. We send nothing vendor-specific: no code-signing
-    // serial, dates or subject (research/06.06-cloud-rest.md#x-bbl-executable-info).
+#if defined(__linux__)
+    // Stock Linux plugin describes the host executable it was loaded into.
+    // app_path comes from /proc/self/exe; the stock Linux capture reports
+    // reason "caller PC not inside main module mapping" and verify_result
+    // "-232" (research/06.06-cloud-rest.md#x-bbl-executable-info).
+    static const std::string info = []() -> std::string {
+        char path[4096] = {0};
+        const ssize_t n = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+        const std::string app_path = n > 0 ? std::string(path, static_cast<std::size_t>(n))
+                                           : std::string{};
+        std::string out = "{\"app_path\":";
+        out += obn::json::escape(app_path);
+        out += ",\"reason\":\"caller PC not inside main module mapping\""
+               ",\"verify_result\":\"-232\"}";
+        return out;
+    }();
+    return info.c_str();
+#else
+    // Non-Linux: the minimal accepted form without vendor code-signing data.
     return R"({"verify_result":"0"})";
+#endif
 }
 
 std::string http_client_id(const std::string& user_id)

@@ -881,14 +881,19 @@ static void test_md5_file_hex_upper_matches_stock_style()
 
 static void test_executable_info_passes_cloud_check()
 {
-    // One value for every leaf and platform: verify_result is a non-negative
-    // integer string and there is no serial_number, which the cloud accepts
-    // without binding us to any vendor code-signing certificate.
+    // Linux reports the stock host-executable shape (app_path + reason +
+    // verify_result -232); other platforms keep the minimal accepted form.
     auto v = obn::json::parse(obn::cloud::executable_info());
     CHECK(v);
     if (!v) return;
     CHECK(v->find("verify_result").is_string());
+#if defined(__linux__)
+    CHECK(v->find("verify_result").as_string() == "-232");
+    CHECK(v->find("reason").is_string());
+    CHECK(v->find("app_path").is_string());
+#else
     CHECK(v->find("verify_result").as_string() == "0");
+#endif
     // No serial_number: the only serial the cloud would accept is the stock
     // one, and we deliberately hardcode nothing vendor-specific.
     CHECK(!v->find("serial_number").is_string());
