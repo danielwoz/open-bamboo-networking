@@ -780,6 +780,19 @@ if(OBN_BUILD_TESTS)
     endif()
     add_test(NAME log COMMAND log_test)
 
+    # Each mode runs in its own process because log.cpp keeps static state
+    # initialized from the first environment/config lookup.
+    if(NOT WIN32)
+        add_executable(log_sink_test tests/log_sink_test.cpp
+            tests/config_stub.cpp
+            src/log.cpp
+            src/os_compat.cpp)
+        target_include_directories(log_sink_test PRIVATE include ${OBN_GENERATED_DIR})
+        foreach(_mode env config off file empty)
+            add_test(NAME log_sink_${_mode} COMMAND log_sink_test ${_mode})
+        endforeach()
+    endif()
+
     # Hermetic regression test for issue #78: the selected printer must
     # survive destruction and recreation of the networking Agent. Kept
     # cross-platform on purpose — the file-replace path in state.cpp is
