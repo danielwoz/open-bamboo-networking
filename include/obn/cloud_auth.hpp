@@ -45,6 +45,8 @@ struct ProfileResult {
     std::string avatar;
     std::string account;    // email
     bool        firmware_beta_open = false; // setting.isFirmwareBetaOpen
+    bool        has_identifier = false;
+    int         identifier     = -1;
     std::string error_message;
 };
 

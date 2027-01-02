@@ -121,6 +121,9 @@ void Store::load_locked()
     s_.nick_name     = root->find("nick_name").as_string();
     s_.avatar        = root->find("avatar").as_string();
     s_.firmware_beta_open = root->find("firmware_beta_open").as_bool();
+    s_.has_identifier     = root->find("has_identifier").as_bool();
+    if (s_.has_identifier)
+        s_.identifier = static_cast<int>(root->find("identifier").as_int(-1));
     OBN_INFO("auth: loaded session for %s (user_id=%s, expires=%s)",
              s_.account.c_str(), s_.user_id.c_str(),
              to_iso8601(s_.expires_at).c_str());
@@ -175,6 +178,12 @@ void Store::persist_locked() const
         add("avatar",        s_.avatar);
         body += "  \"firmware_beta_open\": ";
         body += s_.firmware_beta_open ? "true" : "false";
+        body += ",\n";
+        body += "  \"has_identifier\": ";
+        body += s_.has_identifier ? "true" : "false";
+        body += ",\n";
+        body += "  \"identifier\": ";
+        body += std::to_string(s_.identifier);
         body += "\n";
         body += "}\n";
         out.write(body.data(), static_cast<std::streamsize>(body.size()));
@@ -228,13 +237,21 @@ void Store::update_tokens(const std::string& access,
 void Store::update_profile(const std::string& user_id,
                            const std::string& user_name,
                            const std::string& nick_name,
-                           const std::string& avatar)
+                           const std::string& avatar,
+                           const std::string& account,
+                           bool               has_identifier,
+                           int                identifier)
 {
     std::lock_guard<std::mutex> lk(mu_);
     if (!user_id.empty())   s_.user_id   = user_id;
     if (!user_name.empty()) s_.user_name = user_name;
     if (!nick_name.empty()) s_.nick_name = nick_name;
     if (!avatar.empty())    s_.avatar    = avatar;
+    if (!account.empty())   s_.account   = account;
+    if (has_identifier) {
+        s_.has_identifier = true;
+        s_.identifier     = identifier;
+    }
     persist_locked();
 }
 
