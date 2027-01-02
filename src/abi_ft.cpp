@@ -16,6 +16,7 @@
 // that would otherwise have to cross threads.
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -327,18 +328,24 @@ void deliver_result(FT_Job* j, int ec, int resp_ec, std::string json_body)
 void deliver_progress(FT_Job* j, double percent)
 {
     if (!j->msg_cb) return;
-    // Never send 99 — Studio arms an upload-timeout timer on progress==99
-    // (SendToPrinter.cpp).
-    constexpr double kReservedProgress = 99.0;
-    if (percent == kReservedProgress) percent = 98.0;
     if (percent < 0.0) percent = 0.0;
     if (percent > 100.0) percent = 100.0;
 
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "{\"progress\":%.17g}", percent);
+    // Match stock's JSON double formatting (nlohmann shortest round-trip,
+    // keeping ".0" for integral values such as 100.0).
+    char num[64];
+    auto r = std::to_chars(num, num + sizeof(num), percent);
+    std::string numstr;
+    if (r.ec == std::errc()) numstr.assign(num, r.ptr);
+    else {
+        std::snprintf(num, sizeof(num), "%.17g", percent);
+        numstr = num;
+    }
+    if (numstr.find_first_of(".eE") == std::string::npos) numstr += ".0";
+    std::string msg = std::string("{\"progress\":") + numstr + "}";
     ft_job_msg m{};
     m.kind = 0;
-    m.json = buf;
+    m.json = msg.c_str();
     j->msg_cb(j->msg_user, m);
 }
 
@@ -405,8 +412,8 @@ void run_upload_job(FT_Tunnel* t, FT_Job* j)
     cb.cancelled = [j] {
         return j->cancelled.load(std::memory_order_acquire);
     };
-    cb.progress = [j](int pct) {
-        deliver_progress(j, static_cast<double>(pct));
+    cb.progress = [j](double pct) {
+        deliver_progress(j, pct);
     };
 
     obn::tunnel_upload::UploadOutcome outcome;
@@ -429,7 +436,7 @@ void run_upload_job(FT_Tunnel* t, FT_Job* j)
         return;
     }
     if (outcome.ok) {
-        deliver_result(j, 0, outcome.wire_result, {});
+        deliver_result(j, 0, outcome.wire_result, "null");
         return;
     }
     if (outcome.error == "cancelled") {
@@ -459,9 +466,7 @@ void run_download_job(FT_Tunnel* t, FT_Job* j)
     cb.cancelled = [j] {
         return j->cancelled.load(std::memory_order_acquire);
     };
-    cb.progress = [j](int pct) {
-        deliver_progress(j, static_cast<double>(pct));
-    };
+    // Stock emits no progress messages for ft_job download (cmd_type=4).
 
     obn::tunnel_upload::DownloadOutcome outcome;
     std::string connect_err;
@@ -483,7 +488,7 @@ void run_download_job(FT_Tunnel* t, FT_Job* j)
         OBN_DEBUG("ft: download ok path=%s bytes=%zu reply=%.200s",
                  req.path.c_str(), outcome.data.size(),
                  outcome.json_body.c_str());
-        deliver_result(j, 0, outcome.wire_result, std::move(outcome.json_body),
+        deliver_result(j, 0, outcome.wire_result, "null",
                        std::move(outcome.data));
         return;
     }

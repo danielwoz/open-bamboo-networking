@@ -605,8 +605,9 @@ int Agent::run_local_print_job(const BBL::PrintParams&   params,
             return cancel_fn && cancel_fn();
         };
         if (update_fn) update_fn(BBL::PrintingStageUpload, 0, "");
-        cb.progress = [&](int pct) {
-            if (update_fn) update_fn(BBL::PrintingStageUpload, pct, "");
+        cb.progress = [&](double pct) {
+            if (update_fn)
+                update_fn(BBL::PrintingStageUpload, static_cast<int>(pct), "");
         };
 
         obn::tunnel_upload::UploadOutcome outcome;

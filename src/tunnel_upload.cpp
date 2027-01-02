@@ -602,7 +602,6 @@ UploadOutcome run_chunked_upload(obn::tunnel_local::Session* session,
     }
 
     std::uint32_t frag_id = 0;
-    int last_reported_pct = -1;
     std::string digest_lower;
 
     while (offset < fsize) {
@@ -660,11 +659,11 @@ UploadOutcome run_chunked_upload(obn::tunnel_local::Session* session,
         ++frag_id;
 
         if (fsize > 0 && cb.progress) {
-            const int pct = static_cast<int>((offset * 100) / fsize);
-            if (pct != last_reported_pct) {
-                last_reported_pct = pct;
-                cb.progress(pct);
-            }
+            // Stock reports the floating-point percentage after each chunk
+            // (e.g. 54.17753350305309 then 100.0 for a two-chunk upload).
+            const double pct = static_cast<double>(offset) * 100.0 /
+                               static_cast<double>(fsize);
+            cb.progress(pct);
         }
     }
 
@@ -691,7 +690,6 @@ UploadOutcome run_chunked_upload(obn::tunnel_local::Session* session,
     out.wire_result = result_code;
     if (result_code == 0 || result_code == 19) {
         out.ok = true;
-        if (cb.progress) cb.progress(100);
         OBN_INFO("tunnel_upload: done %llu bytes result=%d",
                  static_cast<unsigned long long>(fsize), result_code);
         return out;
