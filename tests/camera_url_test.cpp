@@ -52,6 +52,32 @@ static int test_parse_packed_dev_key()
         CHECK(p.protocols[1] == "agora");
     }
 
+    // Studio's literal JSON protocol fragments (quotes included).
+    {
+        const auto p = obn::camera::parse_packed_dev_key("01S00A123456789|01.07.03.00|\"tutk\"");
+        CHECK(p.protocols.size() == 1);
+        CHECK(p.protocols[0] == "tutk");
+    }
+    {
+        const auto p = obn::camera::parse_packed_dev_key("01S00A123456789|01.07.03.00|\"agora\"");
+        CHECK(p.protocols.size() == 1);
+        CHECK(p.protocols[0] == "agora");
+    }
+    {
+        const auto p = obn::camera::parse_packed_dev_key("01S00A123456789|01.07.03.00|\"tutk\",\"agora\"|0");
+        CHECK(p.protocols.size() == 2);
+        CHECK(p.protocols[0] == "tutk");
+        CHECK(p.protocols[1] == "agora");
+        CHECK(obn::camera::build_ttcode_request_body(p.serial, p.dev_version, p.protocols)
+              == "{\"dev_id\":\"01S00A123456789\",\"dev_version\":\"01.07.03.00\",\"protocols\":[\"tutk\",\"agora\"]}");
+    }
+    {
+        const auto p = obn::camera::parse_packed_dev_key("01S00A123456789|01.07.03.00|\"\"");
+        CHECK(p.protocols.empty());
+        CHECK(obn::camera::build_ttcode_request_body(p.serial, p.dev_version, p.protocols)
+              == "{\"dev_id\":\"01S00A123456789\",\"dev_version\":\"01.07.03.00\",\"protocols\":[]}");
+    }
+
     return 0;
 }
 
