@@ -536,6 +536,12 @@ struct Tunnel {
     // gstbambusrc does with `g_memdup(sample.buffer, sample.size)`).
     std::vector<uint8_t> frame_buf;
 
+    // First MJPEG frame read during Bambu_StartStream to learn dimensions
+    // and validate the stream, returned by the first Bambu_ReadSample.
+    bool mjpg_first_frame_pending = false;
+    int  mjpg_first_itrack        = 0;
+    int  mjpg_first_flags         = 0;
+
     // Monotonic "decode_time" in the 100-ns units gstbambusrc feeds to
     // gstreamer. We derive it from a steady_clock zeroed at Open() time.
     std::chrono::steady_clock::time_point t0{};
@@ -698,6 +704,30 @@ int ssl_read_all(Tunnel* t, void* buf, size_t len)
         got += static_cast<size_t>(n);
     }
     return 0;
+}
+
+// Extracts JPEG SOF dimensions from a complete FF D8 .. FF D9 frame.
+static bool parse_jpeg_dimensions(const uint8_t* data, std::size_t size,
+                                  int& width, int& height)
+{
+    if (size < 4 || data[0] != 0xff || data[1] != 0xd8) return false;
+    std::size_t i = 2;
+    while (i + 4 <= size) {
+        if (data[i] != 0xff) { ++i; continue; }
+        const uint8_t marker = data[i + 1];
+        if (marker == 0xd9 || marker == 0xda) break;
+        if (marker == 0x00 || marker == 0xff) { i += 2; continue; }
+        const uint16_t len = static_cast<uint16_t>((data[i + 2] << 8) | data[i + 3]);
+        if (marker >= 0xc0 && marker <= 0xc2) {
+            if (i + 9 > size) return false;
+            height = (data[i + 5] << 8) | data[i + 6];
+            width  = (data[i + 7] << 8) | data[i + 8];
+            return width > 0 && height > 0;
+        }
+        if (len < 2) return false;
+        i += 2 + len;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------
@@ -2110,14 +2140,13 @@ static int bambu_open_impl(Bambu_Tunnel tunnel)
     auto* t = static_cast<Tunnel*>(tunnel);
     if (!t) return -1;
 
-    // lv=rtsps/rtsp: video starts in Bambu_StartStream, not here. Skip the
-    // :6000 TLS dial so a blocked CTRL port does not fail an RTSP liveview
-    // (or the TUTK fallback that StartStream runs after RTSP fails).
-    if (t->url.scheme == Scheme::Local &&
-        (t->url.lv == "rtsps" || t->url.lv == "rtsp")) {
+    // Stock Bambu_Open on a local URL returns before any :6000 network I/O;
+    // the TLS dial happens in Bambu_StartStream (video) or Bambu_StartStreamEx
+    // (CTRL), so keep Open cheap and defer the dial there.
+    if (t->url.scheme == Scheme::Local) {
         log_fmt(t->logger, t->log_ctx,
-                "Bambu_Open: lv=%s, deferring video to StartStream",
-                t->url.lv.c_str());
+                "Bambu_Open: local tunnel (lv=%s), deferring :6000 dial to StartStream(Ex)",
+                t->url.lv.empty() ? "" : t->url.lv.c_str());
         return Bambu_success;
     }
 
@@ -2148,20 +2177,6 @@ static int bambu_open_impl(Bambu_Tunnel tunnel)
         return Bambu_success;
     }
 
-    if (!dial_local_tls(t, "Bambu_Open")) {
-        if (!t->url.device.empty()) {
-            log_fmt(t->logger, t->log_ctx,
-                    "Bambu_Open: attempting TUTK cloud fallback for dev=%s",
-                    t->url.device.c_str());
-            if (fallback_to_tutk(t)) {
-                return open_tutk(t);
-            }
-        }
-        return -1;
-    }
-
-    log_fmt(t->logger, t->log_ctx,
-            "Bambu_Open: TLS ready (MJPEG auth deferred to StartStream)");
     return Bambu_success;
 }
 
@@ -2221,7 +2236,14 @@ static int bambu_start_stream_impl(Bambu_Tunnel tunnel, bool /*video*/)
 
     if (t->url.scheme == Scheme::Tutk)
         return t->tutk_source ? Bambu_success : open_tutk(t);
-    if (t->url.scheme == Scheme::Local && !t->ssl) return -1;
+    if (t->url.scheme == Scheme::Local && !t->ssl) {
+        if (!dial_local_tls(t, "Bambu_StartStream")) {
+            if (!t->url.device.empty() && fallback_to_tutk(t)) {
+                return open_tutk(t);
+            }
+            return -1;
+        }
+    }
     if ((t->url.scheme == Scheme::Rtsps ||
          t->url.scheme == Scheme::Rtsp) && !t->rtsp_pass) return -1;
 
@@ -2250,6 +2272,65 @@ static int bambu_start_stream_impl(Bambu_Tunnel tunnel, bool /*video*/)
         t->mjpg_authed = true;
         log_fmt(t->logger, t->log_ctx,
                 "Bambu_StartStream: sent %zu-byte MJPEG auth", sizeof(auth));
+    }
+    // Stock StartStream waits for the first MJPEG frame before returning so
+    // StreamInfo reports the real dimensions (A1: 1536x1080@1) and a printer
+    // that rejects the auth on :6000 fails here with rc=-1, matching stock.
+    if (t->url.scheme == Scheme::Local && !t->ctrl_mode &&
+        !t->mjpg_first_frame_pending) {
+        uint8_t hdr[16];
+        int rc = ssl_read_all(t, hdr, sizeof(hdr));
+        if (rc != 0) {
+            log_fmt(t->logger, t->log_ctx,
+                    "Bambu_StartStream: first MJPEG frame header read failed rc=%d", rc);
+            set_last_error("first MJPEG frame header read failed");
+            return -1;
+        }
+        const auto u32 = [&](std::size_t off) -> std::uint32_t {
+            return  static_cast<std::uint32_t>(hdr[off + 0])
+                  | (static_cast<std::uint32_t>(hdr[off + 1]) << 8)
+                  | (static_cast<std::uint32_t>(hdr[off + 2]) << 16)
+                  | (static_cast<std::uint32_t>(hdr[off + 3]) << 24);
+        };
+        const std::uint32_t payload_size = u32(0);
+        const std::uint32_t itrack       = u32(4);
+        const std::uint32_t flags        = u32(8);
+        if (payload_size == 0 || payload_size > kMaxFrameSize) {
+            log_fmt(t->logger, t->log_ctx,
+                    "Bambu_StartStream: bogus first frame size %u", payload_size);
+            set_last_error("bogus first frame size");
+            return -1;
+        }
+        t->frame_buf.resize(payload_size);
+        rc = ssl_read_all(t, t->frame_buf.data(), payload_size);
+        if (rc != 0) {
+            log_fmt(t->logger, t->log_ctx,
+                    "Bambu_StartStream: first MJPEG frame payload read failed rc=%d", rc);
+            set_last_error("first MJPEG frame payload read failed");
+            return -1;
+        }
+        if (payload_size < 4 ||
+            t->frame_buf[0] != 0xFF || t->frame_buf[1] != 0xD8 ||
+            t->frame_buf[payload_size - 2] != 0xFF ||
+            t->frame_buf[payload_size - 1] != 0xD9) {
+            log_fmt(t->logger, t->log_ctx,
+                    "Bambu_StartStream: first frame JPEG magic mismatch size=%u",
+                    payload_size);
+            set_last_error("JPEG magic mismatch");
+            return -1;
+        }
+        int w = 0, h = 0;
+        if (parse_jpeg_dimensions(t->frame_buf.data(), payload_size, w, h)) {
+            t->width  = w;
+            t->height = h;
+        }
+        t->frame_rate = 1;
+        t->mjpg_first_itrack        = static_cast<int>(itrack);
+        t->mjpg_first_flags         = static_cast<int>(flags);
+        t->mjpg_first_frame_pending = true;
+        log_fmt(t->logger, t->log_ctx,
+                "Bambu_StartStream: first MJPEG frame ready (%dx%d size=%u)",
+                t->width, t->height, payload_size);
     }
     return Bambu_success;
 }
@@ -2394,6 +2475,24 @@ static int bambu_read_sample_impl(Bambu_Tunnel tunnel, Bambu_Sample* sample)
     }
 
     if (!t->ssl) return -1;
+
+    if (t->mjpg_first_frame_pending) {
+        t->mjpg_first_frame_pending = false;
+        auto now = std::chrono::steady_clock::now();
+        auto ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t->t0).count();
+        if (++t->frame_count == 1 || (t->frame_count % 60) == 0) {
+            log_fmt(t->logger, t->log_ctx,
+                    "Bambu_ReadSample: frame #%llu size=%zu itrack=%d flags=%d",
+                    static_cast<unsigned long long>(t->frame_count),
+                    t->frame_buf.size(), t->mjpg_first_itrack, t->mjpg_first_flags);
+        }
+        sample->itrack      = t->mjpg_first_itrack;
+        sample->size        = static_cast<int>(t->frame_buf.size());
+        sample->flags       = t->mjpg_first_flags;
+        sample->buffer      = t->frame_buf.data();
+        sample->decode_time = static_cast<unsigned long long>(ns / 100);
+        return Bambu_success;
+    }
 
     // Read 16-byte frame header.
     uint8_t hdr[16];
