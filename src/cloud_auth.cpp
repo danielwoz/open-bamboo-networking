@@ -192,6 +192,64 @@ std::map<std::string, std::string> bbl_headers(const std::string& access_token,
     return h;
 }
 
+AppCertStatus fetch_app_cert_status(const std::string& region,
+                                    const std::string& application_id,
+                                    const std::map<std::string, std::string>& headers)
+{
+    AppCertStatus r;
+    if (application_id.empty()) {
+        r.error = "empty application id";
+        return r;
+    }
+    const std::string path =
+        "/v1/iot-service/api/user/applications/" + application_id + "/status";
+    auto resp = obn::http::get_json(api_host(region) + path, headers);
+    if (resp.status_code == 500) {
+        // Stock retries the same path on the failover host once on HTTP 500
+        // (research/08.04-lan.md §8.4.6).
+        OBN_WARN("app cert status: HTTP 500, retrying failover host");
+        resp = obn::http::get_json(std::string("https://api.lunkuocorp.com") + path,
+                                   headers);
+    }
+    r.http_status = resp.status_code;
+    if (!resp.error.empty()) {
+        r.error = resp.error;
+        return r;
+    }
+    if (resp.status_code != 200 || resp.body.empty()) {
+        r.error = "http " + std::to_string(resp.status_code);
+        return r;
+    }
+    std::string perr;
+    auto root = obn::json::parse(resp.body, &perr);
+    if (!root) {
+        r.error = perr.empty() ? "bad JSON" : perr;
+        return r;
+    }
+    r.cert_pem = root->find("cert").as_string();
+    // "crl" is an array of PEM CRL strings in the stock /status response;
+    // tolerate a plain string as well.
+    const obn::json::Value crl = root->find("crl");
+    std::string joined;
+    if (crl.is_array()) {
+        for (const auto& e : crl.as_array()) {
+            const std::string pem = e.as_string();
+            if (pem.empty()) continue;
+            if (!joined.empty()) joined += "\n";
+            joined += pem;
+        }
+    } else if (crl.is_string()) {
+        joined = crl.as_string();
+    }
+    r.crl_pem = std::move(joined);
+    if (r.cert_pem.empty() || r.crl_pem.empty()) {
+        r.error = "response missing cert or crl";
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
 AuthResult login_with_ticket(const std::string& region,
                              const std::string& ticket)
 {

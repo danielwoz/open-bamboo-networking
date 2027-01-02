@@ -83,6 +83,23 @@ const char* executable_info();
 // per process, matching the stock plugin's observed behavior.
 std::string http_client_id(const std::string& user_id);
 
+struct AppCertStatus {
+    long        http_status = 0;
+    bool        ok = false;
+    std::string cert_pem;
+    std::string crl_pem;
+    std::string error;
+};
+
+// GET /v1/iot-service/api/user/applications/<application_id>/status.
+// `application_id` is the application leaf CN (see signing::app_cert_leaf_cn()).
+// The headers are the stock identity headers (no Authorization, matching the
+// stock plugin's cert-status call even while logged in).
+AppCertStatus fetch_app_cert_status(
+    const std::string& region,
+    const std::string& application_id,
+    const std::map<std::string, std::string>& headers);
+
 // Shared X-BBL headers captured from the stock plugin. Most endpoints ignore
 // them, but POST /my/task and POST /iot-service/api/user/ttcode enforce
 // X-BBL-Client-Name (must be "BambuStudio"; see config::client_name), and

@@ -56,9 +56,12 @@ OBN_ABI int bambu_network_send_message_to_printer(void* agent,
     return rc;
 }
 
-OBN_ABI int bambu_network_update_cert(void* /*agent*/)
+OBN_ABI int bambu_network_update_cert(void* agent)
 {
     OBN_DEBUG("update_cert");
+    // Stock fetches /user/applications/<leaf>/status here (app cert + CRL);
+    // return 0 even when the fetch fails, matching stock (Studio ignores it).
+    if (auto* a = as_agent(agent)) (void)a->refresh_app_cert_status();
     return BAMBU_NETWORK_SUCCESS;
 }
 

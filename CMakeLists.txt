@@ -1130,6 +1130,7 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     # helpers to obn::cloud_print::test_* wrappers.
     find_package(Threads REQUIRED)
     add_executable(cloud_print_test tests/cloud_print_test.cpp
+        src/abi_lan.cpp
         ${OBN_TEST_CORE_SOURCES})
     target_include_directories(cloud_print_test PRIVATE include ${OBN_GENERATED_DIR})
     target_compile_definitions(cloud_print_test PRIVATE
@@ -1143,6 +1144,7 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         OpenSSL::SSL
         OpenSSL::Crypto
         ZLIB::ZLIB
+        Threads::Threads
     )
     add_test(NAME cloud_print COMMAND cloud_print_test)
 
