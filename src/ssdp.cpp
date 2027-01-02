@@ -164,19 +164,25 @@ std::string to_device_info_json(const Headers& h)
     const std::string sec_link    = h.value("devseclink.bambu.com");
     const std::string ssdp_ver    = h.value("devversion.bambu.com");
     const std::string conn_name   = h.value("devinf.bambu.com");
+    const std::string dev_signal  = h.value("devsignal.bambu.com");
 
+    // The stock plugin emits the device map sorted by key. Older slicers read
+    // the firmware version from dev_version, while Studio 02.09.02.65's
+    // DeviceManager::on_machine_alive reads only ssdp_version, so emit both
+    // with the same firmware value and keep the keys in sorted order.
     std::ostringstream os;
     os << "{"
-       << "\"dev_name\":"        << json_escape(dev_name)
+       << "\"bind_state\":"      << json_escape(bind_state)
+       << ",\"connect_type\":"   << json_escape(connect_t)
+       << ",\"connection_name\":"<< json_escape(conn_name)
        << ",\"dev_id\":"         << json_escape(dev_id)
        << ",\"dev_ip\":"         << json_escape(dev_ip)
+       << ",\"dev_name\":"       << json_escape(dev_name)
+       << ",\"dev_signal\":"     << json_escape(dev_signal)
        << ",\"dev_type\":"       << json_escape(dev_type)
-       << ",\"dev_signal\":"     << json_escape("")
-       << ",\"connect_type\":"   << json_escape(connect_t)
-       << ",\"bind_state\":"     << json_escape(bind_state)
+       << ",\"dev_version\":"    << json_escape(ssdp_ver)
        << ",\"sec_link\":"       << json_escape(sec_link)
        << ",\"ssdp_version\":"   << json_escape(ssdp_ver)
-       << ",\"connection_name\":"<< json_escape(conn_name)
        << "}";
     return os.str();
 }

@@ -378,9 +378,63 @@ static void test_404_response_accepted()
     CHECK(doc.find("dev_type").as_string() == "");
 }
 
+// Stock 02.09.02.50 emits a sorted device map with dev_version; Studio
+// 02.09.02.65's DeviceManager::on_machine_alive reads only ssdp_version, so
+// both keys carry the same firmware value in sorted order.
+static void test_device_json_stock_key_order()
+{
+    obn::ssdp::Headers h;
+    h.set("usn", "SYNTHD2DEV00001");
+    h.set("location", "192.0.2.47");
+    h.set("devmodel.bambu.com", "O1D");
+    h.set("devname.bambu.com", "Bambu H2D");
+    h.set("devconnect.bambu.com", "cloud");
+    h.set("devbind.bambu.com", "occupied");
+    h.set("devseclink.bambu.com", "secure");
+    h.set("devversion.bambu.com", "01.04.20.00");
+    h.set("devinf.bambu.com", "wlan0");
+    h.set("devsignal.bambu.com", "-57");
+
+    const std::string json = obn::ssdp::to_device_info_json(h);
+    CHECK(json ==
+          "{\"bind_state\":\"occupied\",\"connect_type\":\"cloud\","
+          "\"connection_name\":\"wlan0\",\"dev_id\":\"SYNTHD2DEV00001\","
+          "\"dev_ip\":\"192.0.2.47\",\"dev_name\":\"Bambu H2D\","
+          "\"dev_signal\":\"-57\",\"dev_type\":\"O1D\","
+          "\"dev_version\":\"01.04.20.00\",\"sec_link\":\"secure\","
+          "\"ssdp_version\":\"01.04.20.00\"}");
+    auto parsed = obn::json::parse(json);
+    CHECK(parsed.has_value());
+    if (parsed) {
+        CHECK(parsed->find("dev_version").as_string() == "01.04.20.00");
+        CHECK(parsed->find("ssdp_version").as_string() == "01.04.20.00");
+    }
+}
+
+// Header values can carry quotes, backslashes and control bytes; the emitted
+// device JSON must escape them so Studio's parser sees the original value.
+static void test_json_escape_in_device_info()
+{
+    obn::ssdp::Headers h;
+    h.set("usn", "DEV\\\"1");
+    h.set("location", "192.0.2.50");
+    h.set("devmodel.bambu.com", "O1D");
+    const std::string name("q\"b\\s\x08\x0c\r\n\t\x01z");
+    h.set("devname.bambu.com", name);
+
+    std::string json;
+    obn::json::Value doc;
+    if (!device_doc(h, json, doc)) return;
+    CHECK(doc.find("dev_name").as_string() == name);
+    CHECK(doc.find("dev_id").as_string() == "DEV\\\"1");
+    CHECK(json.find("\\u0001") != std::string::npos);
+    CHECK(json.find("\\b") != std::string::npos);
+}
+
 int main()
 {
     test_notify_nt_golden();
+    test_device_json_stock_key_order();
     test_search_response_st_dialect();
     test_lf_lowercase_headers();
     test_colonless_line_dropped();
@@ -392,6 +446,7 @@ int main()
     test_missing_identity_headers();
     test_unknown_model_passthrough();
     test_404_response_accepted();
+    test_json_escape_in_device_info();
 
     // D-08 guard: read_fixture increments fail_count and prints an absolute
     // path on a missing/renamed file; any non-zero count means the suite

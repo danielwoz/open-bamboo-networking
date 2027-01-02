@@ -73,6 +73,18 @@ static void test_lookup_bind_detect_success()
     CHECK(out.result_msg == "ok");
 }
 
+static void test_lookup_bind_detect_version_from_dev_version()
+{
+    obn::Agent a(".");
+    a.cache_ssdp_json_for_bind(
+        R"({"bind_state":"occupied","connect_type":"cloud","dev_id":"DEV012",)"
+        R"("dev_ip":"192.168.1.22","dev_name":"H2D","dev_signal":"",)"
+        R"("dev_type":"O1D","dev_version":"01.04.20.00","sec_link":"secure"})");
+    BBL::detectResult out{};
+    CHECK(a.lookup_bind_detect("192.168.1.22", out, /*wait_ms=*/0) == 0);
+    CHECK(out.version == "01.04.20.00");
+}
+
 static void test_lookup_bind_detect_timeout_when_no_cache()
 {
     obn::Agent a(".");
@@ -635,6 +647,7 @@ int main()
 {
     // Bind-detect lookup.
     test_lookup_bind_detect_success();
+    test_lookup_bind_detect_version_from_dev_version();
     test_lookup_bind_detect_timeout_when_no_cache();
     test_lookup_bind_detect_trims_ip_whitespace();
     test_device_display_name_from_ssdp();

@@ -2797,7 +2797,9 @@ int fill_bind_detect_from_json(const std::string& json, BBL::detectResult& out)
     out.dev_id       = root->find("dev_id").as_string();
     out.dev_name     = root->find("dev_name").as_string();
     out.model_id     = root->find("dev_type").as_string();
-    out.version      = root->find("ssdp_version").as_string();
+    out.version      = root->find("dev_version").as_string();
+    if (out.version.empty())
+        out.version  = root->find("ssdp_version").as_string();
     out.bind_state   = root->find("bind_state").as_string();
     out.connect_type = root->find("connect_type").as_string();
     out.result_msg   = "ok";
