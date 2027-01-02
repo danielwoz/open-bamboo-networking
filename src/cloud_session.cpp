@@ -89,7 +89,8 @@ std::string CloudSession::request_topic_(const std::string& dev_id) const
 
 int CloudSession::start(ConnectedCb on_connected,
                         MessageCb   on_message,
-                        SubscribeFailedCb on_subscribe_failed)
+                        SubscribeFailedCb on_subscribe_failed,
+                        SubscribeAckCb on_subscribe_ack)
 {
     if (started_.exchange(true, std::memory_order_acq_rel)) {
         // Already running - Studio sometimes calls connect_server()
@@ -106,6 +107,7 @@ int CloudSession::start(ConnectedCb on_connected,
         on_connected_       = std::move(on_connected);
         on_message_         = std::move(on_message);
         on_subscribe_failed_= std::move(on_subscribe_failed);
+        on_subscribe_ack_   = std::move(on_subscribe_ack);
         user_id             = user_id_;
         token               = access_token_;
         ca_file             = ca_file_;
@@ -171,6 +173,37 @@ int CloudSession::start(ConnectedCb on_connected,
             cb(-1, rc,
                std::string{"cloud mqtt disconnect rc="} + mqtt::Client::err_str(rc));
         }
+    });
+
+    client->set_on_subscribe([this](const std::string& topic, int granted_qos) {
+        // Only device report subscriptions drive the cloud printer-online
+        // notification. Ignore unrelated topics.
+        const std::string kPrefix = "device/";
+        const std::string kSuffix = "/report";
+        if (topic.size() <= kPrefix.size() + kSuffix.size() ||
+            topic.compare(0, kPrefix.size(), kPrefix) != 0 ||
+            topic.compare(topic.size() - kSuffix.size(), kSuffix.size(),
+                          kSuffix) != 0) {
+            return;
+        }
+        const std::string dev_id = topic.substr(
+            kPrefix.size(), topic.size() - kPrefix.size() - kSuffix.size());
+        if (granted_qos >= 0x80) {
+            SubscribeFailedCb fail;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                active_.erase(dev_id);
+                fail = on_subscribe_failed_;
+            }
+            if (fail) fail(dev_id);
+            return;
+        }
+        SubscribeAckCb ack;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ack = on_subscribe_ack_;
+        }
+        if (ack) ack(dev_id);
     });
 
     client->set_on_message([this](const mqtt::Message& msg) {

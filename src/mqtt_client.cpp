@@ -143,6 +143,7 @@ Client::Client(std::string client_id)
     ::mosquitto_connect_callback_set(mosq_, &Client::s_on_connect);
     ::mosquitto_disconnect_callback_set(mosq_, &Client::s_on_disconnect);
     ::mosquitto_message_callback_set(mosq_, &Client::s_on_message);
+    ::mosquitto_subscribe_callback_set(mosq_, &Client::s_on_subscribe);
 }
 
 namespace {
@@ -197,6 +198,12 @@ void Client::set_on_message(OnMessageCb cb)
 {
     std::lock_guard<std::mutex> lk(mu_);
     on_message_ = std::move(cb);
+}
+
+void Client::set_on_subscribe(OnSubscribeCb cb)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    on_subscribe_ = std::move(cb);
 }
 
 namespace {
@@ -505,7 +512,14 @@ void Client::stop_reconnect_watch_()
 int Client::subscribe(const std::string& topic, int qos)
 {
     if (!mosq_) return MOSQ_ERR_INVAL;
-    return ::mosquitto_subscribe(mosq_, nullptr, topic.c_str(), qos);
+    // Record the topic before the network thread can process the SUBACK. Holding
+    // mu_ serialises this against s_on_subscribe, which looks up the same map.
+    std::lock_guard<std::mutex> lk(mu_);
+    int mid = 0;
+    const int rc = ::mosquitto_subscribe(mosq_, &mid, topic.c_str(), qos);
+    if (rc == MOSQ_ERR_SUCCESS && mid > 0)
+        pending_sub_topics_[mid] = topic;
+    return rc;
 }
 
 int Client::unsubscribe(const std::string& topic)
@@ -568,6 +582,10 @@ void Client::disconnect()
     }
     remove_trust_bundle_file(merged_trust_path_);
     merged_trust_path_.clear();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_sub_topics_.clear();
+    }
 }
 
 void Client::s_on_connect(::mosquitto* /*m*/, void* obj, int rc)
@@ -594,6 +612,7 @@ void Client::s_on_disconnect(::mosquitto* /*m*/, void* obj, int rc)
     {
         std::lock_guard<std::mutex> lk(self->mu_);
         cb = self->on_disconnect_;
+        self->pending_sub_topics_.clear();
     }
     if (cb) cb(rc);
 }
@@ -622,6 +641,28 @@ void Client::s_on_message(::mosquitto* /*m*/, void* obj, const ::mosquitto_messa
     m.qos    = msg->qos;
     m.retain = msg->retain;
     cb(m);
+}
+
+void Client::s_on_subscribe(::mosquitto* /*m*/, void* obj, int mid,
+                            int qos_count, const int* granted_qos)
+{
+    auto* self = static_cast<Client*>(obj);
+    if (!self) return;
+    const int granted = (qos_count > 0 && granted_qos) ? granted_qos[0] : 0x80;
+    std::string topic;
+    OnSubscribeCb cb;
+    {
+        std::lock_guard<std::mutex> lk(self->mu_);
+        auto it = self->pending_sub_topics_.find(mid);
+        if (it != self->pending_sub_topics_.end()) {
+            topic = std::move(it->second);
+            self->pending_sub_topics_.erase(it);
+        }
+        cb = self->on_subscribe_;
+    }
+    if (!cb || topic.empty()) return;
+    OBN_DEBUG("mqtt subscribe callback mid=%d qos=%d", mid, granted);
+    cb(topic, granted);
 }
 
 } // namespace obn::mqtt

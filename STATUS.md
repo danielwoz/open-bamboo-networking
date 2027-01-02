@@ -62,7 +62,7 @@ Source: [src/abi_callbacks.cpp](src/abi_callbacks.cpp). All entries are thin `st
 | --- | :--: | --- |
 | `bambu_network_set_on_ssdp_msg_fn` | ✅ | Fired on each SSDP `NOTIFY`. |
 | `bambu_network_set_on_user_login_fn` | ✅ | Fired on sign-in / sign-out transitions. |
-| `bambu_network_set_on_printer_connected_fn` | ✅ | Fired when the LAN MQTT broker accepts a connection. |
+| `bambu_network_set_on_printer_connected_fn` | ✅ | LAN MQTT connect; cloud path fires when the broker SUBACKs the device report subscription (`dev_id` in stock_parity, before any report) or on the first device report in the default mode (`tunnel/<id>`). |
 | `bambu_network_set_on_server_connected_fn` | ✅ | Fired when the cloud MQTT broker accepts a connection. |
 | `bambu_network_set_on_http_error_fn` | ✅ | Fired on non-2xx cloud REST from bind stack (`ping_bind` / `bind` / `unbind` / `query_bind_status` / ticket helpers); body clipped to 1024. |
 | `bambu_network_set_get_country_code_fn` | ✅ | Pulled by the agent whenever a cloud request needs the current region. |

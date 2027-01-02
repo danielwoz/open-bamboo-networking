@@ -815,9 +815,11 @@ void Agent::notify_local_connected(int status, const std::string& dev_id, const 
     }
 
     // NOTE: we deliberately do NOT fire on_printer_connected_fn here for LAN
-    // CONNACKs. In stock behaviour that callback is a cloud/tunnel event only
-    // (we still fire it as "tunnel/<id>" from the cloud path on the first
-    // cloud report). Studio's on_printer_connected_fn handler is written for
+    // CONNACKs. In stock behaviour that callback is a cloud/tunnel event only:
+    // stock_parity fires it when the device report subscription is accepted
+    // (SUBACK) with the raw dev_id; the default mode fires it on the first
+    // cloud report as "tunnel/<id>". Studio's
+    // on_printer_connected_fn handler is written for
     // cloud devices and calls MachineObject::erase_user_access_code(); for a
     // LAN printer that was just paired via the "Input access code" dialog the
     // code lives ONLY in user_access_code (access_code stays empty), so erasing
@@ -3657,10 +3659,12 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
             std::lock_guard<std::mutex> lk(mu_);
             first_report = cloud_connected_devs_.insert(dev_id).second;
             if (full_status) cloud_full_status_devs_.insert(dev_id);
-            printer_connected_cb = on_printer_connected_;
-            q                    = queue_on_main_;
-            if (printer_connected_cb)
-                notify = cloud_notified_devs_.insert(dev_id).second;
+            if (!stock_parity) {
+                printer_connected_cb = on_printer_connected_;
+                q                    = queue_on_main_;
+                if (printer_connected_cb)
+                    notify = cloud_notified_devs_.insert(dev_id).second;
+            }
         }
         // Stock over a cloud session starts app-cert provisioning only after a
         // full push_status snapshot (msg 0), not differential (msg 1) or empty
@@ -3671,7 +3675,7 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
                 printer_connected_cb("tunnel/" + dev_id);
             };
             if (q) q(invoke); else invoke();
-        } else if (first_report && !printer_connected_cb) {
+        } else if (first_report && !printer_connected_cb && !stock_parity) {
             OBN_DEBUG("cloud: first report for dev=%s arrived before Studio "
                       "registered on_printer_connected; will notify on a "
                       "later report", dev_id.c_str());
@@ -3693,6 +3697,29 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
             on_msg = on_message_;
         }
         if (on_msg) on_msg(std::move(dev_id), std::move(json));
+    };
+}
+
+std::function<void(std::string)> Agent::make_cloud_subscribe_ack_callback()
+{
+    return [this](std::string dev_id) {
+        // Only stock_parity uses SUBACK-driven online notification; the
+        // default mode keeps the report-driven callback.
+        if (!obn::config::current().stock_parity) return;
+        BBL::OnPrinterConnectedFn cb;
+        BBL::QueueOnMainFn        q;
+        bool                      notify = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cb = on_printer_connected_;
+            q  = queue_on_main_;
+            if (cb) notify = cloud_notified_devs_.insert(dev_id).second;
+        }
+        if (!notify || !cb) return;
+        // Stock passes the bare device id (no tunnel/ prefix) on the cloud
+        // session; deliver it outside mu_ so Studio can re-enter Agent.
+        auto invoke = [cb, dev_id]() { cb(dev_id); };
+        if (q) q(invoke); else invoke();
     };
 }
 
@@ -3823,7 +3850,10 @@ int Agent::connect_cloud()
 
     auto on_sub_fail_cb = make_cloud_subscribe_failure_callback();
 
-    return session->start(on_connected_cb, on_msg_cb, on_sub_fail_cb);
+    auto on_sub_ack_cb = make_cloud_subscribe_ack_callback();
+
+    return session->start(on_connected_cb, on_msg_cb, on_sub_fail_cb,
+                          on_sub_ack_cb);
 }
 
 int Agent::disconnect_cloud()

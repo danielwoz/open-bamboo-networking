@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,6 +58,9 @@ public:
     using OnConnectCb    = std::function<void(int rc)>;
     using OnDisconnectCb = std::function<void(int rc)>;
     using OnMessageCb    = std::function<void(const Message&)>;
+    // Delivered when the broker's SUBACK answers a single-topic subscribe().
+    // granted_qos is the broker's granted QoS (0x80 when rejected).
+    using OnSubscribeCb  = std::function<void(const std::string& topic, int granted_qos)>;
 
     explicit Client(std::string client_id);
     ~Client();
@@ -67,6 +71,7 @@ public:
     void set_on_connect(OnConnectCb cb);
     void set_on_disconnect(OnDisconnectCb cb);
     void set_on_message(OnMessageCb cb);
+    void set_on_subscribe(OnSubscribeCb cb);
 
     // Configures TLS (if enabled) and calls mosquitto_connect_async followed
     // by mosquitto_loop_start. Returns 0 on success, a libmosquitto MOSQ_ERR_*
@@ -98,6 +103,8 @@ private:
     static void s_on_connect(::mosquitto* m, void* obj, int rc);
     static void s_on_disconnect(::mosquitto* m, void* obj, int rc);
     static void s_on_message(::mosquitto* m, void* obj, const ::mosquitto_message* msg);
+    static void s_on_subscribe(::mosquitto* m, void* obj, int mid,
+                               int qos_count, const int* granted_qos);
 
     // libmosquitto's loop thread retries a failed connect on its own but
     // reports nothing while it does, so a printer that refuses :8883 for half
@@ -116,6 +123,11 @@ private:
     OnConnectCb        on_connect_;
     OnDisconnectCb     on_disconnect_;
     OnMessageCb        on_message_;
+    OnSubscribeCb      on_subscribe_;
+    // Packet identifiers of in-flight single-topic SUBSCRIBE calls mapped to
+    // their topic, so the SUBACK callback can name the acknowledged topic.
+    // Guarded by mu_.
+    std::map<int, std::string> pending_sub_topics_;
     std::string        merged_trust_path_;
 
     std::thread             retry_watch_thread_;

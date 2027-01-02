@@ -716,6 +716,49 @@ static int test_logout_only_clears_app_cert_material_when_logged_in()
     return 0;
 }
 
+static int test_agent_cloud_suback_connected()
+{
+    TestDir td;
+    TlsBrokerMock broker(td.cert_path, td.key_path, 0);
+    CHECK(broker.port() > 0);
+    td.load_config(broker.port(), true, /*stock_parity=*/true,
+                   /*cloud_pushall_on_connect=*/false);
+    td.seed_auth("1234567890", "synthetic-token");
+
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    std::mutex cb_mu;
+    int calls = 0;
+    std::string topic;
+    a.set_on_printer_connected_fn([&](std::string t) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        ++calls;
+        topic = std::move(t);
+    });
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return broker.got_connack(); }, 5000));
+    CHECK(a.cloud_add_subscribe({"DEV1"}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return has_subscription(broker, "device/DEV1/report"); }, 5000));
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        return calls >= 1;
+    }, 5000));
+    {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        CHECK(calls == 1);
+        CHECK(topic == "DEV1");
+    }
+    broker.queue_publish("device/DEV1/report", "{}");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        CHECK(calls == 1);
+    }
+    a.disconnect_cloud();
+    a.set_on_printer_connected_fn(nullptr);
+    return 0;
+}
+
 int main()
 {
     std::signal(SIGPIPE, SIG_IGN);
@@ -729,6 +772,7 @@ int main()
         {"connack_other_failure", [] { return test_connack_failure_mapping(1, -1); }},
         {"disconnect_callback", test_disconnect_callback},
         {"subscriptions_and_publish", test_connected_subscriptions_and_publish},
+        {"agent_cloud_suback_connected", test_agent_cloud_suback_connected},
         {"agent_stock_parity_cert_provision_trigger",
          test_agent_stock_parity_cert_provision_trigger},
         {"agent_stock_parity_provision_reconnect",
