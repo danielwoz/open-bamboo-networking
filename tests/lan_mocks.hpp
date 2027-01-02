@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -242,6 +243,42 @@ public:
     int  list_count() const { return list_count_.load(); }
     void set_listing(std::string l) { std::lock_guard<std::mutex> lk(mu_); listing_ = std::move(l); }
 
+    // Test controls for error/cancellation paths.
+    struct ReplyOverride { int code; std::string body; };
+    void set_reply_override(std::string verb, int code, std::string body = "")
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        overrides_[upper(verb)] = ReplyOverride{code, std::move(body)};
+    }
+    void clear_reply_overrides()
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        overrides_.clear();
+    }
+    void set_retr_body(std::string body)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        retr_body_ = std::move(body);
+    }
+    void set_stor_finish(int code, std::string body = "Transfer complete.")
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stor_finish_code_ = code;
+        stor_finish_body_ = std::move(body);
+    }
+    void set_list_finish(int code, std::string body = "Directory send OK.")
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        list_finish_code_ = code;
+        list_finish_body_ = std::move(body);
+    }
+    void set_retr_finish(int code, std::string body = "Transfer complete.")
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        retr_finish_code_ = code;
+        retr_finish_body_ = std::move(body);
+    }
+
 private:
     void loop() {
         while (!stop_) {
@@ -278,6 +315,16 @@ private:
                 else { verb = line.substr(0, sp); arg = line.substr(sp + 1); }
             }
             std::string uv = upper(verb);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = overrides_.find(uv);
+                if (it != overrides_.end()) {
+                    send_ssl_str(ssl, std::to_string(it->second.code) + " "
+                                      + it->second.body + "\r\n");
+                    continue;
+                }
+            }
 
             if (uv == "USER") {
                 send_ssl_str(ssl, "331 Please specify the password.\r\n");
@@ -325,12 +372,26 @@ private:
                 send_ssl_str(ssl, "150 Ok to send data.\r\n");
                 handle_stor(arg, data_listen_fd, prot_private);
                 close_data_listener(data_listen_fd);
-                send_ssl_str(ssl, "226 Transfer complete.\r\n");
+                int fc = 226; std::string fb = "Transfer complete.";
+                { std::lock_guard<std::mutex> lk(mu_);
+                  fc = stor_finish_code_; fb = stor_finish_body_; }
+                send_ssl_str(ssl, std::to_string(fc) + " " + fb + "\r\n");
             } else if (uv == "LIST" || uv == "NLST" || uv == "MLSD") {
                 send_ssl_str(ssl, "150 Here comes the directory listing.\r\n");
                 handle_list(data_listen_fd, prot_private);
                 close_data_listener(data_listen_fd);
-                send_ssl_str(ssl, "226 Directory send OK.\r\n");
+                int fc = 226; std::string fb = "Directory send OK.";
+                { std::lock_guard<std::mutex> lk(mu_);
+                  fc = list_finish_code_; fb = list_finish_body_; }
+                send_ssl_str(ssl, std::to_string(fc) + " " + fb + "\r\n");
+            } else if (uv == "RETR") {
+                send_ssl_str(ssl, "150 Opening BINARY mode data connection.\r\n");
+                handle_retr(arg, data_listen_fd, prot_private);
+                close_data_listener(data_listen_fd);
+                int fc = 226; std::string fb = "Transfer complete.";
+                { std::lock_guard<std::mutex> lk(mu_);
+                  fc = retr_finish_code_; fb = retr_finish_body_; }
+                send_ssl_str(ssl, std::to_string(fc) + " " + fb + "\r\n");
             } else if (uv == "DELE") {
                 send_ssl_str(ssl, "250 Delete operation successful.\r\n");
             } else if (uv == "QUIT") {
@@ -444,6 +505,26 @@ private:
         ::close(dc);
     }
 
+    void handle_retr(const std::string& /*name*/, int data_listen_fd, bool prot_private) {
+        if (data_listen_fd < 0) return;
+        int dc = ::accept(data_listen_fd, nullptr, nullptr);
+        if (dc < 0) return;
+        SSL* dssl = nullptr;
+        if (prot_private) {
+            dssl = SSL_new(ctx_);
+            if (dssl) {
+                SSL_set_fd(dssl, dc);
+                if (SSL_accept(dssl) <= 0) { SSL_free(dssl); ::close(dc); return; }
+            }
+        }
+        std::string body;
+        { std::lock_guard<std::mutex> lk(mu_); body = retr_body_; }
+        if (dssl) send_ssl_str(dssl, body);
+        else      ::send(dc, body.data(), body.size(), 0);
+        if (dssl) { SSL_shutdown(dssl); SSL_free(dssl); }
+        ::close(dc);
+    }
+
     static void close_data_listener(int& fd) {
         if (fd >= 0) { ::close(fd); fd = -1; }
     }
@@ -476,6 +557,14 @@ private:
         "-rwxr-xr-x    1 1002     1002       825312 Jul 14 09:38 3DBenchy.gcode.3mf\r\n"
         "-rwxr-xr-x    1 1002     1002       961941 Jul 12 12:51 BENCHY.gcode.3mf\r\n"
         "-rwxr-xr-x    1 1002     1002        71521 Jul 03 12:21 Hinge.gcode.3mf\r\n";
+    std::string retr_body_;
+    int         stor_finish_code_ = 226;
+    std::string stor_finish_body_ = "Transfer complete.";
+    int         list_finish_code_ = 226;
+    std::string list_finish_body_ = "Directory send OK.";
+    int         retr_finish_code_ = 226;
+    std::string retr_finish_body_ = "Transfer complete.";
+    std::map<std::string, ReplyOverride> overrides_;
     mutable std::mutex mu_;
     std::vector<Stor> stors_;
     std::mutex workers_mu_;
