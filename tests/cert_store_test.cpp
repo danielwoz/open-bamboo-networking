@@ -1,5 +1,6 @@
 #include "obn/cert_store.hpp"
 #include "obn/config.hpp"
+#include "lan_mocks.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -8,10 +9,16 @@
 #include <openssl/x509.h>
 
 #include <chrono>
+#include <csignal>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -69,6 +76,7 @@ static void write_file(const fs::path& p, const std::string& content)
 
 int main()
 {
+    std::signal(SIGPIPE, SIG_IGN);
     fs::path test_root = fs::temp_directory_path() /
         ("obn_cert_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(test_root / "certs");
@@ -211,6 +219,97 @@ int main()
         EVP_PKEY_free(k);
 
         obn::cert_store::forget_printer(dev6);
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 7: ensure_parent_dir, capture_peer_cert_pem, PEM parse failures
+    // -----------------------------------------------------------------------
+    {
+        CHECK(obn::cert_store::ensure_parent_dir((test_root / "new" / "sub" / "file.pem").string()));
+        CHECK(obn::cert_store::ensure_parent_dir("file.pem"));  // no parent
+        fs::path blocker = test_root / "parent_is_file";
+        write_file(blocker, "x");
+        CHECK(!obn::cert_store::ensure_parent_dir((blocker / "child.pem").string()));
+
+        CHECK(!obn::cert_store::set_printer_pub_key_from_cert_pem("", pem_A));
+        CHECK(!obn::cert_store::set_printer_pub_key_from_cert_pem("DEV_EMPTY", ""));
+        CHECK(!obn::cert_store::set_printer_pub_key_from_cert_pem("DEV_BAD_PEM", "not a pem"));
+
+        obn::cert_store::set_printer_pub_key("DEV_NULL", nullptr);
+        CHECK(obn::cert_store::get_printer_pub_key("DEV_NULL") == nullptr);
+
+        // Duplicate set_printer_pub_key keeps the existing entry.
+        CHECK(obn::cert_store::set_printer_pub_key_from_cert_pem("DEV_DUP", pem_A));
+        obn::cert_store::set_printer_pub_key("DEV_DUP", key_B);
+        EVP_PKEY* dup = obn::cert_store::get_printer_pub_key("DEV_DUP");
+        CHECK(dup != nullptr);
+        CHECK(EVP_PKEY_eq(dup, key_A) == 1);
+        EVP_PKEY_free(dup);
+        obn::cert_store::forget_printer("DEV_DUP");
+
+        // prime_pub_key_from_cert_file failures.
+        CHECK(!obn::cert_store::prime_pub_key_from_cert_file(
+            "DEV_PRIME_MISSING", (test_root / "no-such.pem").string()));
+        fs::path badp = test_root / "bad-cert.pem";
+        write_file(badp, "-----BEGIN CERTIFICATE-----\ncorrupt\n");
+        CHECK(!obn::cert_store::prime_pub_key_from_cert_file("DEV_PRIME_BAD", badp.string()));
+
+        // capture_peer_cert_pem: TCP failure, handshake failure, out-dir failure,
+        // and success against a TLS mock.
+        CHECK(!obn::cert_store::capture_peer_cert_pem(
+            "127.0.0.1", 1, 500, (test_root / "unused.pem").string()));
+
+        std::string cert_pem, key_pem;
+        CHECK(lanmock::make_self_signed(cert_pem, key_pem));
+        fs::path mock_cert = test_root / "mock-server.crt";
+        fs::path mock_key  = test_root / "mock-server.key";
+        write_file(mock_cert, cert_pem);
+        write_file(mock_key, key_pem);
+        lanmock::FtpsMock mock(mock_cert.string(), mock_key.string());
+        CHECK(mock.port() > 0);
+
+        fs::path captured = test_root / "certs" / "captured.pem";
+        CHECK(obn::cert_store::capture_peer_cert_pem(
+            "127.0.0.1", mock.port(), 2000, captured.string(), "DEV_CAPTURE"));
+        CHECK(fs::exists(captured));
+        EVP_PKEY* cap_key = obn::cert_store::get_printer_pub_key("DEV_CAPTURE");
+        CHECK(cap_key != nullptr);
+        EVP_PKEY_free(cap_key);
+        obn::cert_store::forget_printer("DEV_CAPTURE");
+
+        fs::path captured_no_sni = test_root / "certs" / "captured-no-sni.pem";
+        CHECK(obn::cert_store::capture_peer_cert_pem(
+            "127.0.0.1", mock.port(), 2000, captured_no_sni.string(), ""));
+        CHECK(fs::exists(captured_no_sni));
+
+        // Parent path is a regular file -> write cannot succeed.
+        CHECK(!obn::cert_store::capture_peer_cert_pem(
+            "127.0.0.1", mock.port(), 2000, (blocker / "child.pem").string(), "DEV_FAIL"));
+        // Plain TCP listener that closes without completing TLS -> handshake failure.
+        {
+            int lfd = -1, lport = 0;
+            lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(lfd >= 0);
+            int one = 1;
+            ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            a.sin_port = 0;
+            CHECK(::bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+            socklen_t sl = sizeof a;
+            CHECK(::getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &sl) == 0);
+            lport = ntohs(a.sin_port);
+            CHECK(::listen(lfd, 4) == 0);
+            std::thread closer([lfd] {
+                int c = ::accept(lfd, nullptr, nullptr);
+                if (c >= 0) ::close(c);
+                ::close(lfd);
+            });
+            CHECK(!obn::cert_store::capture_peer_cert_pem(
+                "127.0.0.1", lport, 1000, (test_root / "handshake-fail.pem").string()));
+            closer.join();
+        }
     }
 
     EVP_PKEY_free(key_A);
