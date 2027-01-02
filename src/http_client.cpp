@@ -111,6 +111,32 @@ void global_init()
     g_inited.store(true, std::memory_order_release);
 }
 
+std::vector<std::pair<std::string, std::string>> build_headers(const Request& req)
+{
+    std::vector<std::pair<std::string, std::string>> hvec;
+    bool        have_ua = false;
+    bool        have_accept = false;
+    bool        have_ct = false;
+    for (const auto& [k, v] : req.headers) {
+        hvec.emplace_back(k, v);
+        std::string lk = k;
+        for (auto& c : lk) c = std::tolower(static_cast<unsigned char>(c));
+        if (lk == "user-agent")   have_ua = true;
+        if (lk == "accept")       have_accept = true;
+        if (lk == "content-type") have_ct = true;
+    }
+    if (!have_ua) hvec.emplace_back("User-Agent", default_user_agent());
+    if (!have_accept && !req.no_default_accept)
+        hvec.emplace_back("accept", "application/json");
+    const bool method_has_body =
+        req.method == Method::POST || req.method == Method::PUT ||
+        req.method == Method::PATCH ||
+        (req.method == Method::DEL && !req.body.empty());
+    if (method_has_body && !have_ct && !req.no_default_content_type)
+        hvec.emplace_back("Content-Type", "application/json");
+    return hvec;
+}
+
 Response perform(const Request& req)
 {
     global_init();
@@ -122,35 +148,17 @@ Response perform(const Request& req)
         return resp;
     }
 
+    const bool method_has_body =
+        req.method == Method::POST || req.method == Method::PUT ||
+        req.method == Method::PATCH ||
+        (req.method == Method::DEL && !req.body.empty());
     curl_slist* hdrs = nullptr;
-    bool        have_ua = false;
-    bool        have_accept = false;
-    bool        have_ct = false;
-    for (const auto& [k, v] : req.headers) {
+    for (const auto& [k, v] : build_headers(req)) {
         // libcurl idiom: "Header:" (no value, no space) removes an
         // internally-added header such as Content-Type or Expect.
         // "Header: value" sends the header normally.
         std::string kv = v.empty() ? (k + ":") : (k + ": " + v);
         hdrs = curl_slist_append(hdrs, kv.c_str());
-        std::string lk = k;
-        for (auto& c : lk) c = std::tolower(static_cast<unsigned char>(c));
-        if (lk == "user-agent")   have_ua = true;
-        if (lk == "accept")       have_accept = true;
-        if (lk == "content-type") have_ct = true;
-    }
-    if (!have_ua) {
-        std::string kv = "User-Agent: " + default_user_agent();
-        hdrs = curl_slist_append(hdrs, kv.c_str());
-    }
-    if (!have_accept && !req.no_default_accept) {
-        hdrs = curl_slist_append(hdrs, "accept: application/json");
-    }
-    const bool method_has_body =
-        req.method == Method::POST || req.method == Method::PUT ||
-        req.method == Method::PATCH ||
-        (req.method == Method::DEL && !req.body.empty());
-    if (method_has_body && !have_ct && !req.no_default_content_type) {
-        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
     }
 
     char errbuf[CURL_ERROR_SIZE] = {0};
