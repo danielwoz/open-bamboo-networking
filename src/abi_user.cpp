@@ -78,7 +78,10 @@ OBN_ABI std::string bambu_network_get_user_id(void* agent)
 OBN_ABI std::string bambu_network_get_user_name(void* agent)
 {
     if (auto* a = as_agent(agent)) {
-        auto v = a->user_session_snapshot().user_name;
+        // Stock returns the login account (email) here; the display name is
+        // exposed through get_user_nickanme and build_login_cmd.
+        auto s = a->user_session_snapshot();
+        const auto& v = s.account.empty() ? s.user_name : s.account;
         OBN_INFO("get_user_name -> '%s'", v.c_str());
         return v;
     }
@@ -99,7 +102,8 @@ OBN_ABI std::string bambu_network_get_user_nickanme(void* agent)
 {
     if (auto* a = as_agent(agent)) {
         auto s = a->user_session_snapshot();
-        auto& v = s.nick_name.empty() ? s.user_name : s.nick_name;
+        // Stock returns the account display name (the login_info user.name).
+        const auto& v = s.user_name.empty() ? s.nick_name : s.user_name;
         OBN_INFO("get_user_nickanme -> '%s'", v.c_str());
         return v;
     }
@@ -119,25 +123,17 @@ namespace {
 // harmless but name+avatar are the ones Studio actually looks at.
 std::string build_session_cmd(const obn::Agent* a, bool logout)
 {
-    if (!a) return "{\"sequence_id\":\"0\",\"command\":\"studio_useroffline\",\"data\":{}}";
+    if (logout || !a)
+        return "{\"command\":\"studio_useroffline\",\"sequence_id\":\"10001\"}";
     auto s = a->user_session_snapshot();
-    const std::string& display_name = s.nick_name.empty() ? s.user_name : s.nick_name;
+    const std::string& display_name = s.user_name.empty() ? s.nick_name : s.user_name;
+    // Match the stock envelope: only avatar and display name reach the
+    // homepage WebView; session tokens are never placed in page messages.
     std::ostringstream os;
-    os << '{';
-    os << "\"sequence_id\":\"0\",";
-    os << "\"command\":" << (logout
-        ? "\"studio_useroffline\""
-        : "\"studio_userlogin\"") << ',';
-    os << "\"data\":{";
-    os << "\"avatar\":"    << obn::json::escape(s.avatar) << ',';
-    os << "\"name\":"      << obn::json::escape(display_name) << ',';
-    os << "\"user_id\":"   << obn::json::escape(s.user_id) << ',';
-    os << "\"user_name\":" << obn::json::escape(s.user_name) << ',';
-    os << "\"nickname\":"  << obn::json::escape(s.nick_name) << ',';
-    os << "\"account\":"   << obn::json::escape(s.account) << ',';
-    os << "\"token\":"     << obn::json::escape(s.access_token) << ',';
-    os << "\"refresh\":"   << obn::json::escape(s.refresh_token);
-    os << "}}";
+    os << "{\"command\":\"studio_userlogin\",\"data\":{";
+    os << "\"avatar\":" << obn::json::escape(s.avatar) << ',';
+    os << "\"name\":"   << obn::json::escape(display_name);
+    os << "},\"sequence_id\":\"10001\"}";
     return os.str();
 }
 
