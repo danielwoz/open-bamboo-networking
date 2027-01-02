@@ -41,6 +41,10 @@
 
 #include <openssl/evp.h>
 
+#ifdef OBN_TESTING
+#include <atomic>
+#endif
+
 namespace obn::print_job {
 
 std::string md5_file_hex_upper(const std::string& path)
@@ -289,6 +293,24 @@ std::string adjust_storage_path(obn::ftps::Client& cli,
 
 } // namespace
 
+#ifdef OBN_TESTING
+namespace {
+std::atomic<int> g_test_ftp_port{0};
+int tested_ftp_port(int port)
+{
+    const int override_port = g_test_ftp_port.load();
+    return override_port > 0 ? override_port : port;
+}
+} // namespace
+
+void test_set_ftp_port_override(int port)
+{
+    g_test_ftp_port.store(port);
+}
+#else
+#  define tested_ftp_port(port) (port)
+#endif
+
 int ftp_upload(const BBL::PrintParams&    p,
                const std::string&         remote_path,
                const std::string&         ca_file,
@@ -319,7 +341,7 @@ int ftp_upload(const BBL::PrintParams&    p,
 
     obn::ftps::ConnectConfig cfg;
     cfg.host     = p.dev_ip;
-    cfg.port     = p.use_ssl_for_ftp ? 990 : 21;
+    cfg.port     = tested_ftp_port(p.use_ssl_for_ftp ? 990 : 21);
     cfg.username = p.username.empty() ? std::string{"bblp"} : p.username;
     cfg.password = p.password;
     cfg.ca_file              = ca_file;
@@ -660,7 +682,12 @@ int Agent::run_local_print_job(const BBL::PrintParams&   params,
     cover_cache::stage_from_3mf(params.dev_id, cover_name, params.filename,
                                 params.plate_index);
 
-    int pub = send_message(params.dev_id, json, /*qos=*/0);
+    // Under stock_parity local_print publishes only on the LAN session (no
+    // cloud fallback), so a secured printer without an installed app cert
+    // fails with the same client-side refusal as the stock plugin.
+    int pub = obn::config::current().stock_parity
+                  ? send_message_to_printer(params.dev_id, json)
+                  : send_message(params.dev_id, json, /*qos=*/0);
     if (pub != 0) {
         OBN_ERROR("local_print: publish project_file failed rc=%d", pub);
         // No job started, so no later job of the name may get this image.
@@ -726,7 +753,12 @@ int Agent::run_sdcard_print_job(const BBL::PrintParams& params,
 
     if (update_fn) update_fn(BBL::PrintingStageSending, 0, "");
 
-    int pub = send_message(params.dev_id, json, /*qos=*/0);
+    // Under stock_parity sdcard_print publishes only on the LAN session so a
+    // missing app cert fails client-side with -4030, as in the stock plugin
+    // (no silent cloud fallback).
+    int pub = obn::config::current().stock_parity
+                  ? send_message_to_printer(params.dev_id, json)
+                  : send_message(params.dev_id, json, /*qos=*/0);
     if (pub != 0) {
         OBN_ERROR("sdcard_print: publish project_file failed rc=%d", pub);
         if (update_fn) update_fn(BBL::PrintingStageERROR,

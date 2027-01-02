@@ -1166,6 +1166,28 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     )
     add_test(NAME lan_provisioning COMMAND lan_provisioning_test)
 
+    # LAN/hybrid print pipeline tests for print_job.cpp: FTPS and :6000
+    # tunnel uploads plus project_file MQTT publishes against loopback mocks,
+    # storage-path probing, MD5/upload-info helpers and cancellation points.
+    add_executable(print_job_test tests/print_job_test.cpp
+        tests/lan_mocks.hpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(print_job_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(print_job_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+    )
+    target_link_libraries(print_job_test PRIVATE
+        obn_mosquitto_iface
+        obn_curl_iface
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+        Threads::Threads
+    )
+    add_test(NAME print_job COMMAND print_job_test)
+
     # In-process tests for obn::Agent itself: SSDP bind-detect lookup,
     # firmware JSON rendering, synthetic subtask ids, selected-printer memory
     # from issue #78 and cloud callback registration. No printer is contacted,
