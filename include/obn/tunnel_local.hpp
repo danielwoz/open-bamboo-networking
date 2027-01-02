@@ -169,8 +169,15 @@ public:
     std::string handshake_note() const;
 
     // One handshake step per call. Returns 0 when ready, 1 while in progress
-    // (caller should poll), -1 on error. `io_mu` serialises SSL access.
-    int handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu);
+    // (caller should poll), -1 on error, -2 when `deadline` expires. `io_mu`
+    // serialises SSL access. A finite `deadline` expects the caller to have
+    // put the descriptor in non-blocking mode: the step then polls against
+    // that absolute deadline, so the whole connect cannot outlive the
+    // caller's budget. The default (time_point::max) keeps the blocking,
+    // polling behaviour used by libBambuSource.
+    int handshake_step(SSL* ssl, const Config& cfg, std::mutex* io_mu,
+                       std::chrono::steady_clock::time_point deadline =
+                           std::chrono::steady_clock::time_point::max());
 
     int send_abi_json(SSL* ssl, const std::string& abi_body, std::mutex* io_mu);
 
@@ -214,8 +221,11 @@ private:
     std::string               hs_note_;
 
     int send_frame(SSL* ssl, std::uint32_t magic, const std::uint8_t* payload,
-                   std::size_t payload_len, std::mutex* io_mu);
-    int try_read_frames(SSL* ssl, std::mutex* io_mu);
+                   std::size_t payload_len, std::mutex* io_mu,
+                   const std::chrono::steady_clock::time_point* deadline = nullptr);
+    // Returns 0 on data, 1 would-block, -1 error/EOF, -2 deadline expired.
+    int try_read_frames(SSL* ssl, std::mutex* io_mu,
+                        const std::chrono::steady_clock::time_point* deadline = nullptr);
     int poll_incoming_wire(SSL* ssl, std::mutex* io_mu, const WireJsonCallback& on_wire);
     bool have_login_ack() const;
 };

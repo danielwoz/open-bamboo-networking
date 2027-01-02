@@ -854,11 +854,303 @@ static int test_ft_progress_and_null_json()
     return 0;
 }
 
+static int test_connect_timeout_mapping()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    const TunnelMockServer::Mode modes[] = {
+        TunnelMockServer::Mode::AcceptStallTls,
+        TunnelMockServer::Mode::StallHandshake,
+    };
+    for (const auto mode : modes) {
+        TunnelMockServer srv(certs.cert, certs.key, mode);
+        CHECK(srv.port() > 0);
+
+        FT_TunnelHandle* t = nullptr;
+        CHECK(ft_tunnel_create(local_tunnel_url(srv.port()).c_str(), &t) == FT_OK);
+        CHECK(t != nullptr);
+        ConnCbState st;
+        CHECK(ft_tunnel_set_status_cb(t, on_status, &st) == FT_OK);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const ft_err rc = ft_tunnel_sync_connect(t);
+        const long long elapsed = ms_since(t0);
+
+        CHECK(rc == FT_ETIMEOUT);
+        CHECK(elapsed >= 4500 && elapsed <= 8000);
+        CHECK(st.status_calls == 2);
+        CHECK(st.first_status_old == 2 && st.first_status_new == 2 &&
+              st.first_status_err == 0);
+        CHECK(st.status_old == 1 && st.status_new == 1 && st.status_err == 1);
+        CHECK(st.status_msg == "Create Tunnel Failed: 2");
+        if (mode == TunnelMockServer::Mode::StallHandshake) {
+            CHECK(srv.tls_ready() >= 1);
+            CHECK(srv.logins_seen() >= 1);
+        }
+        CHECK(ft_tunnel_shutdown(t) == FT_OK);
+        ft_tunnel_release(t);
+    }
+
+    // start_connect maps the same deadline expiry to FT_ETIMEOUT in its cb.
+    {
+        TunnelMockServer srv(certs.cert, certs.key,
+                             TunnelMockServer::Mode::AcceptStallTls);
+        FT_TunnelHandle* t = nullptr;
+        CHECK(ft_tunnel_create(local_tunnel_url(srv.port()).c_str(), &t) == FT_OK);
+        CHECK(t != nullptr);
+        ConnCbState st;
+        CHECK(ft_tunnel_set_status_cb(t, on_status, &st) == FT_OK);
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(ft_tunnel_start_connect(t, on_conn, &st) == FT_OK);
+        const long long elapsed = ms_since(t0);
+        CHECK(st.called);
+        CHECK(st.ok == 1);
+        CHECK(st.err == FT_ETIMEOUT);
+        CHECK(elapsed >= 4500 && elapsed <= 8000);
+        CHECK(st.status_calls == 2);
+        CHECK(st.first_status_new == 2 && st.first_status_err == 0);
+        CHECK(st.status_old == 1 && st.status_new == 1 && st.status_err == 1);
+        CHECK(st.status_msg == "Create Tunnel Failed: 2");
+        CHECK(ft_tunnel_shutdown(t) == FT_OK);
+        ft_tunnel_release(t);
+    }
+    return 0;
+}
+
+static int test_connect_error_mapping()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    const TunnelMockServer::Mode modes[] = {
+        TunnelMockServer::Mode::CloseAfterLogin,
+        TunnelMockServer::Mode::RejectTls,
+    };
+    for (const auto mode : modes) {
+        TunnelMockServer srv(certs.cert, certs.key, mode);
+        CHECK(srv.port() > 0);
+
+        FT_TunnelHandle* t = nullptr;
+        CHECK(ft_tunnel_create(local_tunnel_url(srv.port()).c_str(), &t) == FT_OK);
+        CHECK(t != nullptr);
+        ConnCbState st;
+        CHECK(ft_tunnel_set_status_cb(t, on_status, &st) == FT_OK);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const ft_err rc = ft_tunnel_sync_connect(t);
+        const long long elapsed = ms_since(t0);
+
+        CHECK(rc == FT_EIO);
+        CHECK(elapsed < 2500);
+        CHECK(st.status_calls == 2);
+        CHECK(st.first_status_old == 2 && st.first_status_new == 2 &&
+              st.first_status_err == 0);
+        CHECK(st.status_old == 1 && st.status_new == 1 && st.status_err == 1);
+        CHECK(st.status_msg == "Create Tunnel Failed: 2");
+        if (mode == TunnelMockServer::Mode::CloseAfterLogin) {
+            CHECK(srv.logins_seen() >= 1);
+        }
+        CHECK(ft_tunnel_shutdown(t) == FT_OK);
+        ft_tunnel_release(t);
+    }
+
+    // Connection refused: immediate non-timeout failure, not FT_ETIMEOUT.
+    {
+        FT_TunnelHandle* t = nullptr;
+        CHECK(ft_tunnel_create(
+            "bambu:///local/127.0.0.1?port=1&user=bblp&passwd=MOCKCODE"
+            "&device=127.0.0.1", &t) == FT_OK);
+        CHECK(t != nullptr);
+        ConnCbState st;
+        CHECK(ft_tunnel_set_status_cb(t, on_status, &st) == FT_OK);
+        const auto t0 = std::chrono::steady_clock::now();
+        const ft_err rc = ft_tunnel_sync_connect(t);
+        CHECK(rc == FT_EIO);
+        CHECK(ms_since(t0) < 1000);
+        CHECK(st.status_calls == 2);
+        CHECK(st.status_new == 1 && st.status_err == 1);
+        CHECK(ft_tunnel_shutdown(t) == FT_OK);
+        ft_tunnel_release(t);
+    }
+    return 0;
+}
+
+static int test_job_connect_timeout_and_error_mapping()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    const char* job_json[3] = {
+        "{\"cmd_type\":7}",
+        "{\"cmd_type\":5,\"dest_storage\":\"emmc\",\"dest_name\":\"mock.gcode.3mf\","
+        "\"file_path\":\"mock_payload.bin\"}",
+        "{\"cmd_type\":4,\"path\":\"mem:/26\",\"is_mem_file\":true,"
+        "\"target_path\":\"\"}",
+    };
+
+    auto run_batch = [&](TunnelMockServer::Mode mode, int want_ec,
+                         long long min_ms, long long max_ms) -> int {
+        TunnelMockServer srv(certs.cert, certs.key, mode);
+        CHECK(srv.port() > 0);
+
+        FT_TunnelHandle* tunnels[3] = {nullptr, nullptr, nullptr};
+        FT_JobHandle*    jobs[3]    = {nullptr, nullptr, nullptr};
+        JobCbState       states[3];
+        const auto t0 = std::chrono::steady_clock::now();
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(ft_tunnel_create(local_tunnel_url(srv.port()).c_str(),
+                                   &tunnels[i]) == FT_OK);
+            CHECK(tunnels[i] != nullptr);
+            CHECK(ft_job_create(job_json[i], &jobs[i]) == FT_OK);
+            CHECK(jobs[i] != nullptr);
+            CHECK(ft_job_set_result_cb(jobs[i], on_job_result, &states[i]) == FT_OK);
+            CHECK(ft_job_set_msg_cb(jobs[i], on_job_msg, &states[i]) == FT_OK);
+            CHECK(ft_tunnel_start_job(tunnels[i], jobs[i]) == FT_OK);
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(wait_for_flag(states[i].mu, states[i].cv, states[i].got_result,
+                                static_cast<int>(max_ms + 3000)));
+            CHECK(states[i].last_result.ec == want_ec);
+            CHECK(states[i].last_result.resp_ec == 0);
+            ft_job_result r{};
+            CHECK(ft_job_get_result(jobs[i], 100, &r) == FT_OK);
+            CHECK(r.ec == want_ec);
+            CHECK(r.resp_ec == 0);
+            CHECK(r.json == nullptr);
+            CHECK(r.bin == nullptr);
+            CHECK(r.bin_size == 0);
+        }
+
+        const long long elapsed = ms_since(t0);
+        CHECK(elapsed >= min_ms && elapsed <= max_ms);
+        CHECK(srv.accepts() >= 3);
+        if (mode == TunnelMockServer::Mode::AcceptStallTls) {
+            CHECK(srv.tls_ready() == 0);
+        } else {
+            CHECK(srv.tls_ready() >= 3);
+            CHECK(srv.logins_seen() >= 3);
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(ft_tunnel_shutdown(tunnels[i]) == FT_OK);
+            ft_tunnel_release(tunnels[i]);
+            ft_job_release(jobs[i]);
+        }
+        return 0;
+    };
+
+    // A stall during TCP/TLS or the login handshake reaches every job type as
+    // FT_ETIMEOUT under the same overall deadline.
+    CHECK(run_batch(TunnelMockServer::Mode::AcceptStallTls, FT_ETIMEOUT,
+                    4500, 8000) == 0);
+    // A peer that accepts TLS and closes after login is a non-timeout failure.
+    CHECK(run_batch(TunnelMockServer::Mode::CloseAfterLogin, FT_EIO,
+                    0, 2500) == 0);
+    return 0;
+}
+
+static int test_connect_success_and_ability_mock()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    TunnelMockServer srv(certs.cert, certs.key, TunnelMockServer::Mode::OkHandshake);
+    CHECK(srv.port() > 0);
+
+    FT_TunnelHandle* t = nullptr;
+    CHECK(ft_tunnel_create(local_tunnel_url(srv.port()).c_str(), &t) == FT_OK);
+    CHECK(t != nullptr);
+    ConnCbState st;
+    CHECK(ft_tunnel_set_status_cb(t, on_status, &st) == FT_OK);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const ft_err rc = ft_tunnel_sync_connect(t);
+    CHECK(rc == FT_OK);
+    CHECK(ms_since(t0) < 2000);
+    CHECK(st.status_calls == 2);
+    CHECK(st.first_status_old == 2 && st.first_status_new == 2 &&
+          st.first_status_err == 0);
+    CHECK(st.status_old == 3 && st.status_new == 3 && st.status_err == 0);
+    CHECK(st.status_msg.empty());
+
+    FT_JobHandle* j = nullptr;
+    CHECK(ft_job_create("{\"cmd_type\":7}", &j) == FT_OK);
+    CHECK(j != nullptr);
+    JobCbState jst;
+    CHECK(ft_job_set_result_cb(j, on_job_result, &jst) == FT_OK);
+    CHECK(ft_job_set_msg_cb(j, on_job_msg, &jst) == FT_OK);
+    CHECK(ft_tunnel_start_job(t, j) == FT_OK);
+    CHECK(wait_for_flag(jst.mu, jst.cv, jst.got_result, 3000));
+    CHECK(jst.last_result.ec == 0);
+    CHECK(jst.last_result.resp_ec == 0);
+    CHECK(jst.last_json == "[\"emmc\",\"udisk\"]");
+    CHECK(srv.ability_replies() >= 1);
+    ft_job_release(j);
+
+    CHECK(ft_tunnel_shutdown(t) == FT_OK);
+    ft_tunnel_release(t);
+    return 0;
+}
+
+static std::string wire_root_dump(int cmdtype, long long seq, int result,
+                                  obn::json::Value reply)
+{
+    obn::json::Object root;
+    root["cmdtype"]  = obn::json::Value(static_cast<double>(cmdtype));
+    root["mtype"]    = obn::json::Value(12289.0);
+    root["sequence"] = obn::json::Value(static_cast<double>(seq));
+    root["result"]   = obn::json::Value(static_cast<double>(result));
+    root["reply"]    = std::move(reply);
+    return obn::json::Value(std::move(root)).dump();
+}
+
+static bool run_ft_job_wait(FT_TunnelHandle* t, const std::string& json,
+                            JobCbState& st, int ms = 5000)
+{
+    FT_JobHandle* j = nullptr;
+    if (ft_job_create(json.c_str(), &j) != FT_OK || !j) return false;
+    if (ft_job_set_result_cb(j, on_job_result, &st) != FT_OK ||
+        ft_job_set_msg_cb(j, on_job_msg, &st) != FT_OK) {
+        ft_job_release(j);
+        return false;
+    }
+    bool ok = false;
+    if (ft_tunnel_start_job(t, j) == FT_OK)
+        ok = wait_for_flag(st.mu, st.cv, st.got_result, ms);
+    ft_job_release(j);
+    return ok;
+}
+
+static std::string read_all(const fs::path& p)
+{
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+// Connection offline guards and ConnectParams defaults; no servers needed.
 int main()
 {
     struct Case { const char* name; int (*fn)(); };
     const Case cases[] = {
         {"ft_progress_and_null_json", test_ft_progress_and_null_json},
+        {"connect_timeout_mapping", test_connect_timeout_mapping},
+        {"connect_error_mapping", test_connect_error_mapping},
+        {"job_connect_timeout_and_error_mapping",
+         test_job_connect_timeout_and_error_mapping},
+        {"connect_success_and_ability_mock",
+         test_connect_success_and_ability_mock},
     };
     int failures = 0;
     for (const auto& c : cases) {

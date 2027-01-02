@@ -15,8 +15,8 @@
 // so Studio's UI state machine never hangs waiting for a completion
 // that would otherwise have to cross threads.
 
-#include <atomic>
 #include <charconv>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -75,6 +75,14 @@ namespace {
 constexpr const char* kUnsupportedMsg =
     "FileTransfer for this URL is not supported (non-LAN / cloud TUTK). "
     "Studio will fall back to FTP (see README)";
+
+// Stock ft_tunnel_status pairs: 2->2 while connecting, 3->3 on ready, 1->1
+// with err=1 on failure; their failure notice is reused verbatim (see
+// research/08.14-file-transfer.md).
+constexpr int kTunnelStatusFailed  = 1;
+constexpr int kTunnelStatusPending = 2;
+constexpr int kTunnelStatusReady   = 3;
+constexpr const char* kCreateTunnelFailedMsg = "Create Tunnel Failed: 2";
 
 constexpr int kCmdTypeDownload     = 4;
 constexpr int kCmdTypeUpload       = 5;
@@ -349,19 +357,46 @@ void deliver_progress(FT_Job* j, double percent)
     j->msg_cb(j->msg_user, m);
 }
 
-std::string connect_lan_tunnel(FT_Tunnel* t)
+struct LanConnectResult {
+    int         code = obn::tunnel_upload::Connection::kConnectOk;
+    std::string error;
+};
+
+ft_err ft_connect_err(int connect_code)
+{
+    return connect_code == obn::tunnel_upload::Connection::kConnectTimeout
+        ? FT_ETIMEOUT
+        : FT_EIO;
+}
+
+void emit_tunnel_status(FT_Tunnel* t, int old_status, int new_status,
+                        int err, const char* msg)
+{
+    if (t && t->status_cb) {
+        t->status_cb(t->status_user, old_status, new_status, err, msg);
+    }
+}
+
+LanConnectResult connect_lan_tunnel(FT_Tunnel* t)
 {
     if (!t->conn) {
         t->conn = std::make_unique<obn::tunnel_upload::Connection>();
     }
     if (t->conn->is_connected()) return {};
 
-    std::string err;
-    if (t->conn->connect(connect_params(t->lan), &err) != 0) {
-        OBN_WARN("ft: tunnel_local connect failed: %s", err.c_str());
-        return err.empty() ? "connect failed" : err;
+    LanConnectResult r;
+    r.code = t->conn->connect(connect_params(t->lan), &r.error);
+    if (r.code != obn::tunnel_upload::Connection::kConnectOk) {
+        OBN_WARN("ft: tunnel_local connect failed (%s): %s",
+                 r.code == obn::tunnel_upload::Connection::kConnectTimeout
+                     ? "timeout" : "error",
+                 r.error.empty() ? "connect failed" : r.error.c_str());
+        if (r.error.empty()) {
+            r.error = r.code == obn::tunnel_upload::Connection::kConnectTimeout
+                ? "connect timed out" : "connect failed";
+        }
     }
-    return {};
+    return r;
 }
 
 void run_ability_job(FT_Tunnel* t, FT_Job* j)
@@ -377,8 +412,9 @@ void run_ability_job(FT_Tunnel* t, FT_Job* j)
             ability_json = t->ability_cache;
             use_cache    = true;
         } else {
-            if (std::string err = connect_lan_tunnel(t); !err.empty()) {
-                ec = FT_EIO;
+            const LanConnectResult cr = connect_lan_tunnel(t);
+            if (cr.code != obn::tunnel_upload::Connection::kConnectOk) {
+                ec = ft_connect_err(cr.code);
             } else {
                 auto outcome = t->conn->query_media_ability();
                 if (!outcome.ok) {
@@ -417,11 +453,11 @@ void run_upload_job(FT_Tunnel* t, FT_Job* j)
     };
 
     obn::tunnel_upload::UploadOutcome outcome;
-    std::string connect_err;
+    LanConnectResult connect_res;
     {
         std::lock_guard<std::mutex> lk(t->lan_mu);
-        connect_err = connect_lan_tunnel(t);
-        if (connect_err.empty()) {
+        connect_res = connect_lan_tunnel(t);
+        if (connect_res.code == obn::tunnel_upload::Connection::kConnectOk) {
             outcome = t->conn->upload(req, cb);
         }
     }
@@ -430,9 +466,12 @@ void run_upload_job(FT_Tunnel* t, FT_Job* j)
     // ft_tunnel_shutdown() from the result callback (one-shot mem download),
     // which re-locks lan_mu; calling it while still holding the lock above
     // would deadlock.
-    if (!connect_err.empty()) {
-        OBN_WARN("ft: upload: connect failed: %s", connect_err.c_str());
-        deliver_result(j, FT_EIO, 0, {});
+    if (connect_res.code != obn::tunnel_upload::Connection::kConnectOk) {
+        OBN_WARN("ft: upload: connect failed (%s): %s",
+                 connect_res.code == obn::tunnel_upload::Connection::kConnectTimeout
+                     ? "timeout" : "error",
+                 connect_res.error.c_str());
+        deliver_result(j, ft_connect_err(connect_res.code), 0, {});
         return;
     }
     if (outcome.ok) {
@@ -469,19 +508,22 @@ void run_download_job(FT_Tunnel* t, FT_Job* j)
     // Stock emits no progress messages for ft_job download (cmd_type=4).
 
     obn::tunnel_upload::DownloadOutcome outcome;
-    std::string connect_err;
+    LanConnectResult connect_res;
     {
         std::lock_guard<std::mutex> lk(t->lan_mu);
-        connect_err = connect_lan_tunnel(t);
-        if (connect_err.empty()) {
+        connect_res = connect_lan_tunnel(t);
+        if (connect_res.code == obn::tunnel_upload::Connection::kConnectOk) {
             outcome = t->conn->download(req, cb);
         }
     }
 
     // Never call result_cb under lan_mu — see run_upload_job().
-    if (!connect_err.empty()) {
-        OBN_WARN("ft: download: connect failed: %s", connect_err.c_str());
-        deliver_result(j, FT_EIO, 0, {});
+    if (connect_res.code != obn::tunnel_upload::Connection::kConnectOk) {
+        OBN_WARN("ft: download: connect failed (%s): %s",
+                 connect_res.code == obn::tunnel_upload::Connection::kConnectTimeout
+                     ? "timeout" : "error",
+                 connect_res.error.c_str());
+        deliver_result(j, ft_connect_err(connect_res.code), 0, {});
         return;
     }
     if (outcome.ok) {
@@ -561,25 +603,26 @@ OBN_ABI ft_err ft_tunnel_start_connect(FT_TunnelHandle* h, ft_tunnel_connect_cb 
     t->conn_user = user;
 
     if (t->is_lan) {
-        std::string err;
+        emit_tunnel_status(t, kTunnelStatusPending, kTunnelStatusPending, 0, "");
+        LanConnectResult cr;
         {
             std::lock_guard<std::mutex> lk(t->lan_mu);
-            err = connect_lan_tunnel(t);
+            cr = connect_lan_tunnel(t);
         }
         // Never call Studio's callbacks under lan_mu: a failed connect makes
         // FileTransferObject fail its pending requests, which can reach
         // reset_locked() -> ft_tunnel_shutdown() and re-lock lan_mu.
-        if (!err.empty()) {
-            OBN_WARN("ft: start_connect: %s", err.c_str());
-            if (cb) cb(user, /*ok=*/1, /*err=*/FT_EIO, err.c_str());
-            if (t->status_cb) {
-                t->status_cb(t->status_user, 0, /*new=*/-1, FT_EIO, err.c_str());
-            }
+        if (cr.code != obn::tunnel_upload::Connection::kConnectOk) {
+            const int fterr = ft_connect_err(cr.code);
+            OBN_WARN("ft: start_connect: %s", cr.error.c_str());
+            if (cb) cb(user, /*ok=*/1, /*err=*/fterr, cr.error.c_str());
+            emit_tunnel_status(t, kTunnelStatusFailed, kTunnelStatusFailed,
+                               1, kCreateTunnelFailedMsg);
             return FT_OK;
         }
         OBN_INFO("ft: start_connect: tunnel up (ip=%s)", t->lan.ip.c_str());
         if (cb) cb(user, /*ok=*/0, /*err=*/0, "ok");
-        if (t->status_cb) t->status_cb(t->status_user, 0, /*new=*/1, 0, "ok");
+        emit_tunnel_status(t, kTunnelStatusReady, kTunnelStatusReady, 0, "");
         return FT_OK;
     }
 
@@ -597,15 +640,22 @@ OBN_ABI ft_err ft_tunnel_sync_connect(FT_TunnelHandle* h)
     if (!t) return FT_EINVAL;
 
     if (t->is_lan) {
-        std::lock_guard<std::mutex> lk(t->lan_mu);
-        OBN_INFO("ft: sync_connect: opening tunnel to %s", t->lan.ip.c_str());
-        std::string err = connect_lan_tunnel(t);
-        if (err.empty()) {
+        emit_tunnel_status(t, kTunnelStatusPending, kTunnelStatusPending, 0, "");
+        LanConnectResult cr;
+        {
+            std::lock_guard<std::mutex> lk(t->lan_mu);
+            OBN_INFO("ft: sync_connect: opening tunnel to %s", t->lan.ip.c_str());
+            cr = connect_lan_tunnel(t);
+        }
+        if (cr.code == obn::tunnel_upload::Connection::kConnectOk) {
             OBN_INFO("ft: sync_connect: tunnel up");
+            emit_tunnel_status(t, kTunnelStatusReady, kTunnelStatusReady, 0, "");
             return FT_OK;
         }
-        OBN_WARN("ft: sync_connect: %s", err.c_str());
-        return FT_EIO;
+        OBN_WARN("ft: sync_connect: %s", cr.error.c_str());
+        emit_tunnel_status(t, kTunnelStatusFailed, kTunnelStatusFailed,
+                           1, kCreateTunnelFailedMsg);
+        return ft_connect_err(cr.code);
     }
 
     OBN_INFO("ft_tunnel_sync_connect: returning FT_EIO (stub)");

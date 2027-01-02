@@ -20,9 +20,8 @@ struct ConnectParams {
     std::string password;
     std::string client_id;  // random UUID when empty
     std::string client_ver; // OBN_VERSION_STRING when empty
-    // > 0: TLS dial plus login must finish within this many ms in total.
-    // 0 keeps the per-step timeouts (5 s dial, 3 s per read, up to 64
-    // steps), which can hold the connection for minutes.
+    // > 0: TLS dial plus login must finish within this many ms in total,
+    // capped at Connection::kConnectTimeoutMs. 0 uses kConnectTimeoutMs.
     int         handshake_deadline_ms = 0;
 };
 
@@ -80,7 +79,17 @@ public:
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    // TLS dial + BambuTunnelLocal handshake. Returns 0 on success.
+    // Overall connect budget (TCP + TLS + tunnel handshake), matching the
+    // stock plugin's ~6 s ft_* connect timeout.
+    static constexpr int kConnectTimeoutMs = 6000;
+
+    // TLS dial + BambuTunnelLocal handshake. Returns kConnectOk (0) on
+    // success, kConnectError (-1) on a non-timeout failure, or
+    // kConnectTimeout (-2) when the overall deadline expires. Callers that
+    // only compare `!= 0` (cover cache, print upload) keep their behaviour.
+    static constexpr int kConnectOk      = 0;
+    static constexpr int kConnectError   = -1;
+    static constexpr int kConnectTimeout = -2;
     int connect(const ConnectParams& p, std::string* err_out = nullptr);
     void disconnect();
     bool is_connected() const;
