@@ -84,8 +84,24 @@ _obn_byte_to_hex2(${_obn_b2} _obn_h2)
 set(OBN_ABI_VERSION_HEX "0x${_obn_h0}${_obn_h1}${_obn_h2}")
 message(STATUS "obn: ABI_VERSION=${OBN_ABI_VERSION_HEX} (from OBN_VERSION=${OBN_VERSION})")
 
+# The default of obn.conf's stock_parity option. OFF keeps upstream's
+# behaviour; builds can turn it ON so the plugin follows the stock plugin's
+# externally visible LAN connect and app-certificate provisioning sequence.
+option(OBN_DEFAULT_STOCK_PARITY
+    "Default value of obn.conf stock_parity (mimic stock plugin LAN setup)" OFF)
+if(OBN_DEFAULT_STOCK_PARITY)
+    add_compile_definitions(OBN_DEFAULT_STOCK_PARITY=1)
+    set(_obn_stock_parity_default 1)
+else()
+    add_compile_definitions(OBN_DEFAULT_STOCK_PARITY=0)
+    set(_obn_stock_parity_default 0)
+endif()
+message(STATUS "obn: default stock_parity=${_obn_stock_parity_default}")
+
+
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/packaging/obn.conf.in"
      OBN_CONF_DEFAULT_TEMPLATE)
+string(CONFIGURE "${OBN_CONF_DEFAULT_TEMPLATE}" OBN_CONF_DEFAULT_TEMPLATE @ONLY)
 # The template is embedded into obn_conf_default.h at configure time, so CMake
 # has to know it is an input: without this an edit to obn.conf.in keeps
 # shipping the previously generated default config.

@@ -6,6 +6,10 @@
 
 #include <string>
 
+#ifndef OBN_DEFAULT_STOCK_PARITY
+#define OBN_DEFAULT_STOCK_PARITY 0
+#endif
+
 namespace obn::config {
 
 inline constexpr const char* kConfigFileName = "obn.conf";
@@ -58,7 +62,9 @@ struct Settings {
 
     // Ask each freshly subscribed cloud device for a full status snapshot
     // (pushing.pushall) once per session instead of waiting for the printer
-    // to volunteer telemetry.
+    // to volunteer telemetry. Ignored while stock_parity is on: the stock
+    // plugin does not send an autonomous pushall on connect or subscribe and
+    // leaves the request to the slicer. Default mode keeps honoring this.
     bool cloud_pushall_on_connect = true;
 
     // Print behavior overrides
@@ -80,7 +86,28 @@ struct Settings {
     // MQTT connection persistence: Orca Slicer unconditionally tears down
     // and re-establishes the MQTT session after every print job, causing a
     // 5-30s reconnection delay.  Enabled by default to work around this.
+    // Ignored while stock_parity is on (the stock plugin closes the LAN
+    // session when the slicer asks it to).
     bool mqtt_keep_connection        = true;
+
+    // Match the stock plugin's externally visible LAN and cloud MQTT setup
+    // where known: before the first verified LAN MQTT connect, capture the
+    // printer's leaf certificate when no cached pin exists (an existing pin
+    // skips that handshake), provision the app certificate in the stock order
+    // (security.app_cert_list, then security.app_cert_install after its reply,
+    // triggered by the first LAN report or by the first full cloud push_status
+    // snapshot (msg 0)), and
+    // never start provisioning from install_device_cert calls before that
+    // trigger, forward no raw security frames to the slicer, close the LAN
+    // session immediately on disconnect_printer(), and do not auto-reopen it
+    // after an explicit disconnect. On cloud MQTT this also suppresses the
+    // autonomous pushall kickstart, uses the stock slicer client id and user
+    // channel subscription, publishes security frames at QoS 1 with stock
+    // sequence ids and key order, and fires on_printer_connected with the raw
+    // device id when the device report subscription is accepted (SUBACK),
+    // before any report arrives. Default
+    // is the build's OBN_DEFAULT_STOCK_PARITY option; obn.conf overrides it.
+    bool stock_parity                = OBN_DEFAULT_STOCK_PARITY != 0;
 
     // Replace the LAN IP reported by the printer in push_status with the
     // IP used in connect_printer.  Needed for NAT / port-forwarding setups

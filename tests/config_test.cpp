@@ -70,6 +70,10 @@ static int test_create_template()
     CHECK(content.find("block_cloud = 1") != std::string::npos);
     CHECK(content.find("cloud_print = cloud_only") != std::string::npos);
     CHECK(content.find("cloud_hide_history = 0") != std::string::npos);
+    CHECK(content.find("stock_parity = ") != std::string::npos);
+    CHECK(content.find(std::string("stock_parity = ") +
+                       (OBN_DEFAULT_STOCK_PARITY ? "1" : "0"))
+          != std::string::npos);
     // slim_cloud qualifies cloud_print, so the template keeps it right after.
     CHECK(content.find("slim_cloud = 0") != std::string::npos);
     CHECK(content.find("cloud_print = cloud_only") < content.find("slim_cloud = 0"));
@@ -173,6 +177,7 @@ static int test_new_keys()
                "disable_camera_preview = 1\n"
                "prefer_lan_over_tutk = 1\n"
                "mqtt_keep_connection = yes\n"
+               "stock_parity = yes\n"
                "override_lan_ip = yes\n"
                "patch_mqtt_home_flag = yes\n"
                "patch_mqtt_ipcam_file = true\n"
@@ -194,6 +199,7 @@ static int test_new_keys()
     CHECK(cfg.disable_camera_preview == true);
     CHECK(cfg.prefer_lan_over_tutk == true);
     CHECK(cfg.mqtt_keep_connection == true);
+    CHECK(cfg.stock_parity == true);
     CHECK(cfg.override_lan_ip == true);
     CHECK(cfg.patch_mqtt_home_flag == true);
     CHECK(cfg.patch_mqtt_ipcam_file == true);
@@ -222,6 +228,7 @@ static int test_new_keys_defaults()
     CHECK(cfg.disable_camera_preview == false);
     CHECK(cfg.prefer_lan_over_tutk == false);
     CHECK(cfg.mqtt_keep_connection == true);
+    CHECK(cfg.stock_parity == (OBN_DEFAULT_STOCK_PARITY != 0));
     CHECK(cfg.override_lan_ip == false);
     CHECK(cfg.patch_mqtt_home_flag == false);
     CHECK(cfg.patch_mqtt_ipcam_file == false);
@@ -265,17 +272,64 @@ static int test_cloud_mqtt_port_bounds()
     return 0;
 }
 
+static int test_all_remaining_keys()
+{
+    const fs::path dir = make_temp_dir();
+    write_conf(dir,
+               "log_stderr = 1\n"
+               "log_to_file = 1\n"
+               "log_file = /tmp/obn.log\n"
+               "cloud_global_web_host = https://web.example.invalid\n"
+               "cloud_global_mqtt_host = mqtt.example.invalid\n"
+               "cloud_cn_web_host = https://cn-web.example.invalid\n"
+               "cloud_cn_mqtt_host = cn.mqtt.example.invalid\n"
+               "cloud_pushall_on_connect = 0\n"
+               "slicer_key_pem = /tmp/key.pem\n"
+               "slicer_cert_pem = /tmp/cert.pem\n"
+               "slicer_crl_pem = /tmp/crl.pem\n"
+               "client_name = CustomSlicer\n"
+               "os_override = windows\n");
+    const auto cfg = obn::config::load_or_create(dir.string());
+    CHECK(cfg.log_stderr == "1");
+    CHECK(cfg.log_to_file == "1");
+    CHECK(cfg.log_file == "/tmp/obn.log");
+    CHECK(cfg.cloud_global_web_host == "https://web.example.invalid");
+    CHECK(cfg.cloud_global_mqtt_host == "mqtt.example.invalid");
+    CHECK(cfg.cloud_cn_web_host == "https://cn-web.example.invalid");
+    CHECK(cfg.cloud_cn_mqtt_host == "cn.mqtt.example.invalid");
+    CHECK(cfg.cloud_pushall_on_connect == false);
+    CHECK(cfg.slicer_key_pem == "/tmp/key.pem");
+    CHECK(cfg.slicer_cert_pem == "/tmp/cert.pem");
+    CHECK(cfg.slicer_crl_pem == "/tmp/crl.pem");
+    CHECK(cfg.os_override == "windows");
+    CHECK(cfg.client_name == "CustomSlicer");
+    return 0;
+}
+
+static int test_template_read_back()
+{
+    const fs::path dir = make_temp_dir();
+    const auto cfg = obn::config::load_or_create(dir.string());
+    CHECK(cfg.stock_parity == (OBN_DEFAULT_STOCK_PARITY != 0));
+    CHECK(cfg.block_cloud == true);
+    CHECK(cfg.cloud_pushall_on_connect == true);
+    CHECK(cfg.mqtt_keep_connection == true);
+    return 0;
+}
+
 static int test_invalid_bool_keeps_defaults()
 {
     const fs::path dir = make_temp_dir();
     write_conf(dir,
                "lan_tls_skip_verify = on\n"
+               "stock_parity = on\n"
                "block_cloud = off\n"
                "cloud_pushall_on_connect = off\n"
                "mqtt_keep_connection = no\n"
                "force_ftps = junk\n");
     auto cfg = obn::config::load_or_create(dir.string());
     CHECK(cfg.lan_tls_skip_verify == true);
+    CHECK(cfg.stock_parity == true);
     CHECK(cfg.block_cloud == false);
     CHECK(cfg.cloud_pushall_on_connect == false);
     CHECK(cfg.mqtt_keep_connection == false);
@@ -284,11 +338,13 @@ static int test_invalid_bool_keeps_defaults()
     // Unrecognised values keep each key's current/default state instead of
     // silently flipping default-true options off.
     write_conf(dir,
+               "stock_parity = junk\n"
                "block_cloud = junk\n"
                "cloud_pushall_on_connect = junk\n"
                "mqtt_keep_connection = junk\n"
                "patch_mqtt_home_flag = junk\n");
     cfg = obn::config::load_or_create(dir.string());
+    CHECK(cfg.stock_parity == (OBN_DEFAULT_STOCK_PARITY != 0));
     CHECK(cfg.block_cloud == true);
     CHECK(cfg.cloud_pushall_on_connect == true);
     CHECK(cfg.mqtt_keep_connection == true);
@@ -308,6 +364,8 @@ int main()
     if (test_new_keys_defaults() != 0) return 1;
     if (test_load_if_exists() != 0) return 1;
     if (test_cloud_mqtt_port_bounds() != 0) return 1;
+    if (test_all_remaining_keys() != 0) return 1;
+    if (test_template_read_back() != 0) return 1;
     if (test_invalid_bool_keeps_defaults() != 0) return 1;
 
     {

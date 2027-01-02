@@ -106,6 +106,7 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
     else if (key == "disable_camera_preview")      out.disable_camera_preview = truthy(val, out.disable_camera_preview);
     else if (key == "prefer_lan_over_tutk")        out.prefer_lan_over_tutk = truthy(val, out.prefer_lan_over_tutk);
     else if (key == "mqtt_keep_connection")        out.mqtt_keep_connection = truthy(val, out.mqtt_keep_connection);
+    else if (key == "stock_parity")                out.stock_parity = truthy(val, out.stock_parity);
     else if (key == "override_lan_ip")            out.override_lan_ip = truthy(val, out.override_lan_ip);
     else if (key == "patch_mqtt_home_flag")        out.patch_mqtt_home_flag = truthy(val, out.patch_mqtt_home_flag);
     else if (key == "patch_mqtt_ipcam_file")       out.patch_mqtt_ipcam_file = truthy(val, out.patch_mqtt_ipcam_file);
