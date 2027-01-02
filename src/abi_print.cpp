@@ -80,7 +80,9 @@ int run_print_routes(obn::Agent*                  a,
 {
     namespace pr = obn::print_route;
     const auto mode   = effective_mode(which, params);
-    const bool lan_ok = pr::lan_step_allowed(params.comments);
+    const bool lan_ok = pr::lan_step_allowed(
+        params.comments, params.connection_type,
+        obn::config::current().stock_parity);
     const auto routes = pr::routes(mode, entry, lan_ok);
 
     std::string plan;
