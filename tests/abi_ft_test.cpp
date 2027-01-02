@@ -1140,17 +1140,776 @@ static std::string read_all(const fs::path& p)
 }
 
 // Connection offline guards and ConnectParams defaults; no servers needed.
+static int test_connection_offline_guards()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    obn::tunnel_upload::Connection conn;
+    CHECK(!conn.is_connected());
+    CHECK(conn.next_wire_seq() == 1u);
+    CHECK(conn.next_wire_seq() == 2u);
+
+    {
+        obn::tunnel_upload::UploadOutcome o = conn.upload({});
+        CHECK(!o.ok && o.error == "not connected");
+    }
+    {
+        obn::tunnel_upload::DownloadOutcome o = conn.download({});
+        CHECK(!o.ok && o.error == "not connected");
+    }
+    {
+        obn::tunnel_upload::UploadOutcome o = conn.query_media_ability();
+        CHECK(!o.ok && o.error == "not connected");
+    }
+    {
+        auto o = conn.fetch_model_tile_thumbnail("x", 1);
+        CHECK(!o.ok && o.error == "not connected");
+    }
+    conn.disconnect();
+    conn.disconnect();
+
+    obn::tunnel_upload::ConnectParams cp;
+    cp.dev_ip = "127.0.0.1";
+    cp.port = 1;
+    cp.password = "x";
+    obn::tunnel_upload::UploadRequest req;
+    obn::tunnel_upload::UploadOutcome out;
+    req.dest_storage = "emmc";
+    req.dest_name = "x";
+    req.local_path = (dir / "missing").string();
+    CHECK(obn::tunnel_upload::upload_file(
+              cp, req, obn::tunnel_upload::UploadCallbacks{}, &out, 77) == 77);
+    CHECK(!out.error.empty());
+    return 0;
+}
+
+static int test_direct_connection_tunnel_and_upload()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    TunnelMockServer srv(certs.cert, certs.key, TunnelMockServer::Mode::OkHandshake);
+    CHECK(srv.port() > 0);
+    auto init_offset = std::make_shared<std::atomic<int>>(0);
+    auto fail_result = std::make_shared<std::atomic<int>>(0);
+    srv.set_responder([init_offset, fail_result](
+            const std::string& req_json,
+            const std::vector<std::uint8_t>&,
+            SSL*, const TunnelMockServer::WireSendFn& send) {
+        auto root = obn::json::parse(req_json);
+        if (!root) return;
+        const int cmd = static_cast<int>(root->find("cmdtype").as_int(-1));
+        const long long seq = root->find("sequence").as_int(0);
+        if (cmd != 5) return;
+        const bool chunk = root->find("frag_id").is_number();
+        if (!chunk) {
+            obn::json::Object rep;
+            rep["chunk_size"] = obn::json::Value(1.0);
+            rep["offset"] = obn::json::Value(static_cast<double>(init_offset->load()));
+            send(wire_root_dump(5, seq, 1, obn::json::Value(std::move(rep))));
+        } else {
+            send(wire_root_dump(5, seq, fail_result->load(),
+                                obn::json::Value(obn::json::Object{})));
+        }
+    });
+
+    auto connect_conn = [&](obn::tunnel_upload::Connection& conn,
+                            const char* dev_id, const char* cli_id,
+                            const char* cli_ver) -> bool {
+        obn::tunnel_upload::ConnectParams cp;
+        cp.dev_ip = "127.0.0.1";
+        cp.port = srv.port();
+        cp.username = "bblp";
+        cp.password = "MOCKCODE";
+        if (dev_id) cp.dev_id = dev_id;
+        if (cli_id) cp.client_id = cli_id;
+        if (cli_ver) cp.client_ver = cli_ver;
+        std::string err;
+        return conn.connect(cp, &err) == obn::tunnel_upload::Connection::kConnectOk;
+    };
+
+    // Empty dev_id uses the registry serial; empty client_id/version use the
+    // random UUID and build version defaults.
+    {
+        obn::lan_tls::registry_put_ip_serial("127.0.0.1", "127.0.0.1");
+        obn::tunnel_upload::Connection conn;
+        CHECK(connect_conn(conn, nullptr, nullptr, nullptr));
+        CHECK(conn.is_connected());
+        conn.disconnect();
+        CHECK(!conn.is_connected());
+    }
+    // Malformed dev_id with no registry serial still connects when verified
+    // TLS is off; also check an unreachable port reports an error string.
+    {
+        obn::tunnel_upload::Connection conn;
+        CHECK(connect_conn(conn, "", "id-1", "02.09.02.50"));
+        conn.disconnect();
+    }
+    {
+        obn::tunnel_upload::Connection bad;
+        obn::tunnel_upload::ConnectParams cp;
+        cp.dev_ip = "127.0.0.1";
+        cp.port = 1;
+        std::string err;
+        CHECK(bad.connect(cp, &err) != obn::tunnel_upload::Connection::kConnectOk);
+        CHECK(!err.empty());
+    }
+
+    obn::tunnel_upload::Connection conn;
+    CHECK(connect_conn(conn, "MOCKDEV", "id-2", "02.09.02.50"));
+
+    // Missing fields and missing local file fail before sending.
+    {
+        obn::tunnel_upload::UploadOutcome o = conn.upload({});
+        CHECK(!o.ok && o.error == "missing upload fields");
+        obn::tunnel_upload::UploadRequest req;
+        req.dest_storage = "emmc";
+        req.dest_name = "x.gcode.3mf";
+        req.local_path = (dir / "missing.bin").string();
+        o = conn.upload(req);
+        CHECK(!o.ok && o.error == "cannot open local file");
+    }
+
+    // Upload success with two chunks and progress callbacks.
+    fs::path file = dir / "upload.bin";
+    {
+        std::string content(1500, '\0');
+        for (std::size_t i = 0; i < content.size(); ++i)
+            content[i] = static_cast<char>((i * 37) & 0xff);
+        std::ofstream out(file, std::ios::binary);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    obn::tunnel_upload::UploadRequest req;
+    req.dest_storage = "emmc";
+    req.dest_name = "mock.gcode.3mf";
+    req.local_path = file.string();
+    std::vector<double> pcts;
+    obn::tunnel_upload::UploadCallbacks cb;
+    cb.progress = [&](double p) { pcts.push_back(p); };
+    {
+        obn::tunnel_upload::UploadOutcome o = conn.upload(req, cb);
+        CHECK(o.ok);
+        CHECK(o.bytes == 1500u);
+        CHECK(o.md5_lower.size() == 32u);
+        CHECK(o.wire_result == 0);
+        CHECK(pcts.size() == 2u);
+        if (!pcts.empty()) CHECK(pcts.back() == 100.0);
+    }
+    // Resume from a non-zero offset exercises prefix hashing + seek.
+    init_offset->store(200);
+    {
+        pcts.clear();
+        obn::tunnel_upload::UploadOutcome o = conn.upload(req, cb);
+        CHECK(o.ok && o.bytes == 1500u && o.md5_lower.size() == 32u);
+        CHECK(!pcts.empty() && pcts.back() == 100.0);
+    }
+    // Cancellation before any chunk is sent.
+    init_offset->store(0);
+    {
+        obn::tunnel_upload::UploadCallbacks cancel_cb;
+        cancel_cb.cancelled = [] { return true; };
+        obn::tunnel_upload::UploadOutcome o = conn.upload(req, cancel_cb);
+        CHECK(!o.ok && o.error == "cancelled");
+    }
+    // Wire failure result maps to an error outcome.
+    fail_result->store(3);
+    {
+        obn::tunnel_upload::UploadOutcome o = conn.upload(req, cb);
+        CHECK(!o.ok && o.wire_result == 3);
+    }
+    fail_result->store(0);
+    conn.disconnect();
+    return 0;
+}
+
+static int test_direct_downloads_and_ability()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    TunnelMockServer srv(certs.cert, certs.key, TunnelMockServer::Mode::OkHandshake);
+    CHECK(srv.port() > 0);
+    auto mode = std::make_shared<std::atomic<int>>(0);
+    auto ability_bad = std::make_shared<std::atomic<bool>>(false);
+    srv.set_responder([mode, ability_bad](
+            const std::string& req_json,
+            const std::vector<std::uint8_t>&,
+            SSL*, const TunnelMockServer::WireSendFn& send) {
+        auto root = obn::json::parse(req_json);
+        if (!root) return;
+        const int cmd = static_cast<int>(root->find("cmdtype").as_int(-1));
+        const long long seq = root->find("sequence").as_int(0);
+        if (cmd == 7) {
+            obn::json::Object rep;
+            if (!ability_bad->load()) {
+                obn::json::Array st;
+                st.emplace_back(obn::json::Value("emmc"));
+                rep["storage"] = obn::json::Value(std::move(st));
+            }
+            send(wire_root_dump(7, seq, 0, obn::json::Value(std::move(rep))));
+            return;
+        }
+        if (cmd != 4) return;
+        if (mode->load() == 1) {
+            send(wire_root_dump(4, seq, 2, obn::json::Value(obn::json::Object{})));
+            return;
+        }
+        if (mode->load() == 5) {
+            send("not json");
+            return;
+        }
+        obn::json::Object rep;
+        std::string bin;
+        if (mode->load() == 2) {
+            rep["total"] = obn::json::Value(100.0);
+            rep["offset"] = obn::json::Value(0.0);
+            rep["size"] = obn::json::Value(4.0);
+            rep["mem_dl_param_size"] = obn::json::Value(4.0);
+            bin = "DATA";
+        } else if (mode->load() == 3) {
+            rep["total"] = obn::json::Value(100.0);
+            rep["offset"] = obn::json::Value(-5.0);
+            rep["size"] = obn::json::Value(0.0);
+        } else if (mode->load() == 4) {
+            rep["total"] = obn::json::Value(10.0);
+            rep["offset"] = obn::json::Value(20.0);
+            rep["size"] = obn::json::Value(20.0);
+        } else {
+            rep["total"] = obn::json::Value(100.0);
+            rep["offset"] = obn::json::Value(0.0);
+            rep["size"] = obn::json::Value(5.0);
+            bin = "HELLO";
+        }
+        std::string wire = wire_root_dump(4, seq, 0, obn::json::Value(std::move(rep)));
+        if (!bin.empty()) wire += std::string("\n\n") + bin;
+        send(wire);
+    });
+
+    obn::tunnel_upload::Connection conn;
+    obn::tunnel_upload::ConnectParams cp;
+    cp.dev_ip = "127.0.0.1";
+    cp.port = srv.port();
+    cp.dev_id = "MOCKDEV";
+    cp.password = "MOCKCODE";
+    cp.client_id = "id";
+    cp.client_ver = "02.09.02.50";
+    CHECK(conn.connect(cp) == obn::tunnel_upload::Connection::kConnectOk);
+
+    fs::path dump = dir / "dump.bin";
+    setenv("OBN_FT_DUMP_DOWNLOAD", dump.string().c_str(), 1);
+    std::vector<int> pcts;
+    obn::tunnel_upload::DownloadCallbacks cb;
+    cb.progress = [&](int p) { pcts.push_back(p); };
+    obn::tunnel_upload::DownloadRequest req;
+    req.path = "mem:/26";
+    {
+        auto o = conn.download(req, cb);
+        CHECK(o.ok);
+        CHECK(o.data.size() == 5u);
+        CHECK(std::string(o.data.begin(), o.data.end()) == "HELLO");
+        CHECK(!o.json_body.empty());
+        CHECK(!pcts.empty() && pcts.back() == 5);
+        CHECK(read_all(dump) == "HELLO");
+    }
+    // mem_dl_param reply drops the binary chunk and takes the empty-data path.
+    mode->store(2);
+    pcts.clear();
+    {
+        auto o = conn.download(req, cb);
+        CHECK(o.ok && o.data.empty());
+        CHECK(o.json_body.find("mem_dl_param_size") != std::string::npos);
+        CHECK(!pcts.empty() && pcts.back() == 4);
+    }
+    mode->store(3);
+    pcts.clear();
+    {
+        auto o = conn.download(req, cb);
+        CHECK(o.ok);
+        CHECK(!pcts.empty() && pcts.front() == 0);
+    }
+    mode->store(4);
+    pcts.clear();
+    {
+        auto o = conn.download(req, cb);
+        CHECK(o.ok);
+        CHECK(!pcts.empty() && pcts.front() == 100);
+    }
+    mode->store(1);
+    {
+        auto o = conn.download(req, cb);
+        CHECK(!o.ok && o.wire_result == 2);
+        CHECK(o.error.find("wire result=2") != std::string::npos);
+    }
+    mode->store(5);
+    {
+        auto o = conn.download(req, cb);
+        CHECK(!o.ok && o.wire_result == -1);
+    }
+    mode->store(0);
+    {
+        auto o = conn.download({});
+        CHECK(!o.ok && o.error == "missing download path");
+    }
+    // Unopenable dump path logs but does not fail the download.
+    setenv("OBN_FT_DUMP_DOWNLOAD", "/nonexistent-dir/obn-dump.bin", 1);
+    {
+        auto o = conn.download(req, cb);
+        CHECK(o.ok && o.data.size() == 5u);
+    }
+    unsetenv("OBN_FT_DUMP_DOWNLOAD");
+
+    // Ability reply success and parse-failure branches.
+    ability_bad->store(false);
+    {
+        auto o = conn.query_media_ability();
+        CHECK(o.ok && o.json_body == "[\"emmc\"]");
+    }
+    ability_bad->store(true);
+    {
+        auto o = conn.query_media_ability();
+        CHECK(!o.ok && o.error == "bad ability reply");
+    }
+    // Cancellation returns without reading the server reply; keep it last so
+    // the pending frame cannot be mistaken for the next request's response.
+    ability_bad->store(false);
+    {
+        obn::tunnel_upload::DownloadCallbacks cancel_cb;
+        cancel_cb.cancelled = [] { return true; };
+        auto o = conn.download(req, cancel_cb);
+        CHECK(!o.ok && o.error == "cancelled");
+    }
+    conn.disconnect();
+    return 0;
+}
+
+static int test_direct_model_thumbnail_wire()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+
+    TunnelMockServer srv(certs.cert, certs.key, TunnelMockServer::Mode::OkHandshake);
+    CHECK(srv.port() > 0);
+    auto variant = std::make_shared<std::atomic<int>>(0);
+    auto list_fail = std::make_shared<std::atomic<int>>(0);
+    auto sub_fail = std::make_shared<std::atomic<int>>(0);
+    auto sub_empty = std::make_shared<std::atomic<bool>>(false);
+    auto title_read_result = std::make_shared<std::atomic<int>>(0);
+
+    static const std::string png =
+        std::string("\x89PNG\r\n\x1a\n", 8) + std::string("fake-png-body");
+
+    srv.set_responder([variant, list_fail, sub_fail, sub_empty, title_read_result](
+            const std::string& req_json,
+            const std::vector<std::uint8_t>&,
+            SSL*, const TunnelMockServer::WireSendFn& send) {
+        auto root = obn::json::parse(req_json);
+        if (!root) return;
+        const int cmd = static_cast<int>(root->find("cmdtype").as_int(-1));
+        const long long seq = root->find("sequence").as_int(0);
+        if (cmd == 1) {
+            if (list_fail->load() != 0) {
+                send(wire_root_dump(1, seq, list_fail->load(),
+                                    obn::json::Value(obn::json::Object{})));
+                return;
+            }
+            std::string name = "benchy.gcode.3mf";
+            std::string path = "/userdata/model/benchy.gcode.3mf";
+            double t = 1000.0;
+            if (variant->load() == 1) {
+                name = "mystery.gcode.3mf";
+                path = "/userdata/model/mystery.gcode.3mf";
+                t = 2000.0;
+            } else if (variant->load() == 2) {
+                name = "mystery_transient.gcode.3mf";
+                path = "/userdata/model/mystery_transient.gcode.3mf";
+                t = 3000.0;
+            } else if (variant->load() == 3) {
+                name = "other.gcode.3mf";
+                path = "/userdata/model/other.gcode.3mf";
+                t = 4000.0;
+            }
+            obn::json::Object file{
+                {"name", obn::json::Value(name)},
+                {"path", obn::json::Value(path)},
+                {"time", obn::json::Value(t)}};
+            obn::json::Array files;
+            files.emplace_back(obn::json::Value(file));
+            obn::json::Object rep{{"file_lists", obn::json::Value(std::move(files))}};
+            send(wire_root_dump(1, seq, 0, obn::json::Value(std::move(rep))));
+            return;
+        }
+        if (cmd != 2) return;
+        auto paths_v = root->find("req.paths");
+        const auto& paths = paths_v.as_array();
+        const std::string p0 = paths.empty() ? std::string{} : paths[0].as_string();
+        if (sub_fail->load() != 0) {
+            send(wire_root_dump(2, seq, sub_fail->load(),
+                                obn::json::Value(obn::json::Object{})));
+            return;
+        }
+        if (sub_empty->load()) {
+            send(wire_root_dump(2, seq, 0,
+                                obn::json::Value(obn::json::Object{})));
+            return;
+        }
+        if (variant->load() == 2 && p0.find("3dmodel.model") != std::string::npos) {
+            const int tr = title_read_result->load();
+            if (tr != 0) {
+                send(wire_root_dump(2, seq, tr,
+                                    obn::json::Value(obn::json::Object{})));
+                return;
+            }
+        }
+        std::string bin;
+        obn::json::Value reply{obn::json::Object{}};
+        if (p0.find("3dmodel.model") != std::string::npos) {
+            std::string title = variant->load() == 3 ? "OtherTitle" : "MyModel";
+            bin = "<model><metadata name=\"Title\">" + title +
+                  "</metadata></model>";
+        } else if (p0.find("slice_info.config") != std::string::npos) {
+            bin = "<config><plate><metadata key=\"index\" value=\"1\"/></plate></config>";
+        } else {
+            bin = png;
+            obn::json::Object rep{{"path", obn::json::Value(p0)}};
+            reply = obn::json::Value(std::move(rep));
+        }
+        std::string wire = wire_root_dump(2, seq, 0, std::move(reply));
+        wire += std::string("\n\n") + bin;
+        send(wire);
+    });
+
+    obn::tunnel_upload::Connection conn;
+    obn::tunnel_upload::ConnectParams cp;
+    cp.dev_ip = "127.0.0.1";
+    cp.port = srv.port();
+    cp.dev_id = "MOCKDEV";
+    cp.password = "MOCKCODE";
+    cp.client_id = "id";
+    cp.client_ver = "02.09.02.50";
+    CHECK(conn.connect(cp) == obn::tunnel_upload::Connection::kConnectOk);
+
+    // Name match, plate index 0 clamps to 1, image fetched over SUB_FILE.
+    variant->store(0);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("benchy", 0);
+        CHECK(o.ok);
+        CHECK(o.path == "/userdata/model/benchy.gcode.3mf");
+        CHECK(o.data.size() == png.size());
+        CHECK(std::string(o.data.begin(), o.data.end()) == png);
+    }
+    // Missing model name is rejected before listing.
+    {
+        auto o = conn.fetch_model_tile_thumbnail("", 1);
+        CHECK(!o.ok && o.error == "missing model name");
+    }
+    // Name match but empty SUB_FILE payload.
+    sub_empty->store(true);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("benchy", 1);
+        CHECK(!o.ok);
+        CHECK(o.error.find("SUB_FILE thumbnail failed") != std::string::npos);
+    }
+    sub_empty->store(false);
+    // Name match but SUB_FILE returns an error result.
+    sub_fail->store(3);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("benchy", 1);
+        CHECK(!o.ok);
+        CHECK(o.error.find("SUB_FILE thumbnail failed") != std::string::npos);
+    }
+    sub_fail->store(0);
+    // All LIST_INFO storages refused.
+    list_fail->store(17);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("benchy", 1);
+        CHECK(!o.ok);
+        CHECK(o.error.find("LIST_INFO failed") != std::string::npos);
+    }
+    list_fail->store(0);
+
+    // Title fallback path: list names differ, title+slice_info read over wire.
+    variant->store(1);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("MyModel", 1);
+        CHECK(o.ok);
+        CHECK(o.path == "/userdata/model/mystery.gcode.3mf");
+        CHECK(o.data.size() == png.size());
+    }
+    // Cached title but wrong plate: no tile fetch and no matching file.
+    {
+        auto o = conn.fetch_model_tile_thumbnail("MyModel", 2);
+        CHECK(!o.ok);
+        CHECK(o.error == "model not in LIST_INFO");
+    }
+    // Title read refused twice (transient refusal is not cached as final).
+    variant->store(2);
+    title_read_result->store(17);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("MyModel", 1);
+        CHECK(!o.ok);
+        CHECK(o.error.find("3MF title read failed") != std::string::npos);
+    }
+    title_read_result->store(0);
+    // Title mismatch ends the pass with no error text.
+    variant->store(3);
+    {
+        auto o = conn.fetch_model_tile_thumbnail("WantedName", 1);
+        CHECK(!o.ok);
+        CHECK(o.error == "model not in LIST_INFO");
+    }
+    conn.disconnect();
+    return 0;
+}
+
+static int test_ft_upload_download_jobs_loopback()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+    TunnelMockServer srv(certs.cert, certs.key, TunnelMockServer::Mode::OkHandshake);
+    CHECK(srv.port() > 0);
+
+    auto fail_result = std::make_shared<std::atomic<int>>(0);
+    auto dl_fail = std::make_shared<std::atomic<int>>(0);
+    auto ability_bad = std::make_shared<std::atomic<bool>>(false);
+    srv.set_responder([fail_result, dl_fail, ability_bad](
+            const std::string& req_json,
+            const std::vector<std::uint8_t>&,
+            SSL*, const TunnelMockServer::WireSendFn& send) {
+        auto root = obn::json::parse(req_json);
+        if (!root) return;
+        const int cmd = static_cast<int>(root->find("cmdtype").as_int(-1));
+        const long long seq = root->find("sequence").as_int(0);
+        if (cmd == 5) {
+            const bool chunk = root->find("frag_id").is_number();
+            if (!chunk) {
+                obn::json::Object rep;
+                rep["chunk_size"] = obn::json::Value(64.0);
+                rep["offset"] = obn::json::Value(0.0);
+                send(wire_root_dump(5, seq, 1, obn::json::Value(std::move(rep))));
+            } else {
+                send(wire_root_dump(5, seq, fail_result->load(),
+                                    obn::json::Value(obn::json::Object{})));
+            }
+            return;
+        }
+        if (cmd == 4) {
+            if (dl_fail->load() != 0) {
+                send(wire_root_dump(4, seq, dl_fail->load(),
+                                    obn::json::Value(obn::json::Object{})));
+                return;
+            }
+            obn::json::Object rep;
+            rep["total"] = obn::json::Value(100.0);
+            rep["offset"] = obn::json::Value(0.0);
+            rep["size"] = obn::json::Value(5.0);
+            std::string wire = wire_root_dump(4, seq, 0,
+                                              obn::json::Value(std::move(rep)));
+            wire += std::string("\n\n") + "HELLO";
+            send(wire);
+            return;
+        }
+        if (cmd == 7) {
+            obn::json::Object rep;
+            if (!ability_bad->load()) {
+                obn::json::Array st;
+                st.emplace_back(obn::json::Value("emmc"));
+                rep["storage"] = obn::json::Value(std::move(st));
+            }
+            send(wire_root_dump(7, seq, 0, obn::json::Value(std::move(rep))));
+            return;
+        }
+    });
+
+    FT_TunnelHandle* t = nullptr;
+    CHECK(ft_tunnel_create(local_tunnel_url(srv.port()).c_str(), &t) == FT_OK);
+    CHECK(t != nullptr);
+    ConnCbState cst;
+    CHECK(ft_tunnel_set_status_cb(t, on_status, &cst) == FT_OK);
+    CHECK(ft_tunnel_sync_connect(t) == FT_OK);
+
+    fs::path file = dir / "ft_upload.bin";
+    {
+        std::ofstream out(file, std::ios::binary);
+        out << std::string(300, 'A');
+    }
+    auto upload_json = [&](const std::string& path) {
+        return std::string("{\"cmd_type\":5,\"dest_storage\":\"emmc\","
+                           "\"dest_name\":\"ft.gcode.3mf\",\"file_path\":") +
+               obn::json::escape(path) + "}";
+    };
+
+    // Upload success delivers progress messages and json "null".
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(t, upload_json(file.string()), st));
+        CHECK(st.last_result.ec == 0);
+        CHECK(st.last_result.resp_ec == 0);
+        CHECK(st.last_json == "null");
+        CHECK(st.msg_count >= 1);
+    }
+    // Upload failure result maps to FT_EIO with resp_ec.
+    fail_result->store(3);
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(t, upload_json(file.string()), st));
+        CHECK(st.last_result.ec == FT_EIO);
+        CHECK(st.last_result.resp_ec == 3);
+    }
+    fail_result->store(0);
+    // Missing local file.
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(t, upload_json((dir / "nope.bin").string()), st));
+        CHECK(st.last_result.ec == FT_EIO);
+        CHECK(st.last_result.resp_ec == 0);
+    }
+    // Cancelled upload.
+    {
+        FT_JobHandle* j = nullptr;
+        CHECK(ft_job_create(upload_json(file.string()).c_str(), &j) == FT_OK);
+        JobCbState st;
+        CHECK(ft_job_set_result_cb(j, on_job_result, &st) == FT_OK);
+        CHECK(ft_job_set_msg_cb(j, on_job_msg, &st) == FT_OK);
+        CHECK(ft_job_cancel(j) == FT_OK);
+        CHECK(ft_tunnel_start_job(t, j) == FT_OK);
+        CHECK(wait_for_flag(st.mu, st.cv, st.got_result, 5000));
+        CHECK(st.last_result.ec == FT_ECANCELLED);
+        ft_job_release(j);
+    }
+
+    // Download success carries binary data in the result.
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(
+            t,
+            R"({"cmd_type":4,"path":"mem:/26","is_mem_file":true,)"
+            R"("target_path":""})",
+            st));
+        CHECK(st.last_result.ec == 0);
+        CHECK(st.last_result.resp_ec == 0);
+        CHECK(st.last_json == "null");
+        CHECK(std::string(st.last_bin.begin(), st.last_bin.end()) == "HELLO");
+    }
+    dl_fail->store(2);
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(
+            t,
+            R"({"cmd_type":4,"path":"mem:/26","is_mem_file":true})", st));
+        CHECK(st.last_result.ec == FT_EIO);
+        CHECK(st.last_result.resp_ec == 2);
+        CHECK(st.last_bin.empty());
+    }
+    dl_fail->store(0);
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(t, R"({"cmd_type":4})", st));
+        CHECK(st.last_result.ec == FT_EIO);
+        CHECK(st.last_result.resp_ec == 0);
+    }
+    // Ability parse failure.
+    ability_bad->store(true);
+    {
+        JobCbState st;
+        CHECK(run_ft_job_wait(t, R"({"cmd_type":7})", st));
+        CHECK(st.last_result.ec == FT_EIO);
+    }
+    ability_bad->store(false);
+    // Successful ability is cached on the tunnel: the second job does not
+    // query the wire again.
+    {
+        JobCbState st1;
+        CHECK(run_ft_job_wait(t, R"({"cmd_type":7})", st1));
+        CHECK(st1.last_result.ec == 0);
+        CHECK(st1.last_json == "[\"emmc\"]");
+        JobCbState st2;
+        CHECK(run_ft_job_wait(t, R"({"cmd_type":7})", st2));
+        CHECK(st2.last_result.ec == 0);
+        CHECK(st2.last_json == "[\"emmc\"]");
+    }
+    // Cancel last: the cancelled download leaves its reply unread, which
+    // would otherwise satisfy the next request on the shared session.
+    {
+        FT_JobHandle* j = nullptr;
+        CHECK(ft_job_create(
+            R"({"cmd_type":4,"path":"mem:/26","is_mem_file":true})", &j) == FT_OK);
+        JobCbState st;
+        CHECK(ft_job_set_result_cb(j, on_job_result, &st) == FT_OK);
+        CHECK(ft_job_set_msg_cb(j, on_job_msg, &st) == FT_OK);
+        CHECK(ft_job_cancel(j) == FT_OK);
+        CHECK(ft_tunnel_start_job(t, j) == FT_OK);
+        CHECK(wait_for_flag(st.mu, st.cv, st.got_result, 5000));
+        CHECK(st.last_result.ec == FT_ECANCELLED);
+        ft_job_release(j);
+    }
+
+    CHECK(ft_tunnel_shutdown(t) == FT_OK);
+    ft_tunnel_release(t);
+    return 0;
+}
+
+static int test_start_connect_success_net_ver()
+{
+    const fs::path dir = make_dir();
+    load_config(dir, false, false);
+    const MockCertFiles certs = write_mock_cert_files(dir);
+    CHECK(certs.ok);
+    TunnelMockServer srv(certs.cert, certs.key, TunnelMockServer::Mode::OkHandshake);
+    CHECK(srv.port() > 0);
+
+    const std::string url =
+        "bambu:///local/127.0.0.1?port=" + std::to_string(srv.port()) +
+        "&user=bblp&passwd=MOCKCODE&device=MOCKDEV&net_ver=02.09.02.50";
+    FT_TunnelHandle* t = nullptr;
+    CHECK(ft_tunnel_create(url.c_str(), &t) == FT_OK);
+    CHECK(t != nullptr);
+    ConnCbState st;
+    CHECK(ft_tunnel_set_status_cb(t, on_status, &st) == FT_OK);
+    CHECK(ft_tunnel_start_connect(t, on_conn, &st) == FT_OK);
+    CHECK(st.called);
+    CHECK(st.ok == 0);
+    CHECK(st.err == 0);
+    CHECK(st.status_calls == 2);
+    CHECK(st.status_old == 3 && st.status_new == 3);
+
+    JobCbState ast;
+    CHECK(run_ft_job_wait(t, R"({"cmd_type":7})", ast));
+    CHECK(ast.last_result.ec == 0);
+    CHECK(ast.last_json == "[\"emmc\",\"udisk\"]");
+    CHECK(ft_tunnel_shutdown(t) == FT_OK);
+    ft_tunnel_release(t);
+    return 0;
+}
+
 int main()
 {
     struct Case { const char* name; int (*fn)(); };
     const Case cases[] = {
         {"ft_progress_and_null_json", test_ft_progress_and_null_json},
+        {"url_parsing_and_stub", test_url_parsing_and_stub},
+        {"job_create_and_stub", test_job_create_and_stub},
+        {"lan_job_error_paths", test_lan_job_error_paths},
         {"connect_timeout_mapping", test_connect_timeout_mapping},
         {"connect_error_mapping", test_connect_error_mapping},
         {"job_connect_timeout_and_error_mapping",
          test_job_connect_timeout_and_error_mapping},
         {"connect_success_and_ability_mock",
          test_connect_success_and_ability_mock},
+        {"connection_offline_guards", test_connection_offline_guards},
+        {"direct_connection_tunnel_and_upload",
+         test_direct_connection_tunnel_and_upload},
+        {"direct_downloads_and_ability", test_direct_downloads_and_ability},
+        {"direct_model_thumbnail_wire", test_direct_model_thumbnail_wire},
+        {"ft_upload_download_jobs_loopback", test_ft_upload_download_jobs_loopback},
+        {"start_connect_success_net_ver", test_start_connect_success_net_ver},
     };
     int failures = 0;
     for (const auto& c : cases) {

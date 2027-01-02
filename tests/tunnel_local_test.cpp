@@ -221,6 +221,160 @@ static void test_build_list_info_abi()
     CHECK(abi.find("\"storage\":\"internal\"") != std::string::npos);
 }
 
+static void test_wrap_and_binary_helpers()
+{
+    CHECK(obn::tunnel_local::wrap_ctrl_abi("").empty());
+    const std::string whitespace = "  \n\t";
+    CHECK(obn::tunnel_local::wrap_ctrl_abi(whitespace) == whitespace);
+    CHECK(obn::tunnel_local::wrap_ctrl_abi("plain text") == "plain text");
+    const std::string already = R"({"mtype":12289,"cmdtype":1})";
+    CHECK(obn::tunnel_local::wrap_ctrl_abi(already) == already);
+    const std::string wrapped =
+        obn::tunnel_local::wrap_ctrl_abi("{\"cmdtype\":1}\n ");
+    CHECK(wrapped == R"({"mtype":12289,"cmdtype":1})");
+
+    const std::string with_bin =
+        obn::tunnel_local::wrap_ctrl_abi_with_binary(
+            R"({"cmdtype":2})", "XYZ", 3);
+    CHECK(with_bin.find(R"("mtype":12289)") != std::string::npos);
+    CHECK(with_bin.size() >= 5 &&
+          with_bin.compare(with_bin.size() - 5, 5, "\n\nXYZ") == 0);
+    const std::string no_bin =
+        obn::tunnel_local::wrap_ctrl_abi_with_binary(
+            R"({"cmdtype":2})", nullptr, 3);
+    CHECK(no_bin.find("\n\n") == std::string::npos);
+}
+
+static void test_split_json_prefix_variants()
+{
+    std::string json;
+    std::vector<std::uint8_t> bin;
+    CHECK(!obn::tunnel_local::split_json_prefix(nullptr, 0, &json, &bin));
+    CHECK(!obn::tunnel_local::split_json_prefix(
+        reinterpret_cast<const std::uint8_t*>("abc"), 3, &json, &bin));
+    CHECK(!obn::tunnel_local::split_json_prefix(
+        reinterpret_cast<const std::uint8_t*>("{\"a\":1"), 6, &json, &bin));
+
+    // Braces and escaped quotes inside strings stay part of the JSON.
+    const std::string nested = R"({"a":{"b":"} \"x\""}})";
+    CHECK(obn::tunnel_local::split_json_prefix(
+        reinterpret_cast<const std::uint8_t*>(nested.data()),
+        nested.size(), &json, &bin));
+    CHECK(json == nested);
+    CHECK(bin.empty());
+
+    // CRLFCRLF separator.
+    const std::string crlf = std::string(R"({"x":1})") + "\r\n\r\nBIN";
+    CHECK(obn::tunnel_local::split_json_prefix(
+        reinterpret_cast<const std::uint8_t*>(crlf.data()),
+        crlf.size(), &json, &bin));
+    CHECK(json == R"({"x":1})");
+    CHECK(bin.size() == 3u &&
+          std::memcmp(bin.data(), "BIN", 3) == 0);
+
+    // A lone newline is binary data, not a separator.
+    const std::string lone = std::string(R"({"x":1})") + "\nN";
+    CHECK(obn::tunnel_local::split_json_prefix(
+        reinterpret_cast<const std::uint8_t*>(lone.data()),
+        lone.size(), &json, &bin));
+    CHECK(json == R"({"x":1})");
+    CHECK(bin.size() == 2u && bin[0] == '\n' && bin[1] == 'N');
+}
+
+static std::vector<std::uint8_t> frame_body_bytes(const std::string& payload)
+{
+    const auto hdr = obn::tunnel_local::build_frame_header(
+        static_cast<std::uint32_t>(payload.size()),
+        obn::tunnel_local::kMagicCtrlServer, 7u);
+    std::vector<std::uint8_t> out(hdr.begin(), hdr.end());
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+static void test_pending_frames_and_reply_json()
+{
+    CHECK(obn::tunnel_local::parse_wire_reply_json("not json").empty());
+    CHECK(obn::tunnel_local::parse_wire_reply_json(R"({"reply":[]})").empty());
+    CHECK(obn::tunnel_local::parse_wire_reply_json(
+              R"({"result":0,"reply":{"a":1,"b":"x"}})") == R"({"a":1,"b":"x"})");
+
+    std::vector<std::uint8_t> buf;
+    auto add = [&](const std::string& payload) {
+        auto f = frame_body_bytes(payload);
+        buf.insert(buf.end(), f.begin(), f.end());
+    };
+    add(R"({"cmdtype":1,"result":0})");
+    add(std::string(R"({"cmdtype":2})") + "\n\nBINARY");
+    add("plainbody");
+    add("");
+    const auto f = frame_body_bytes(R"({"partial":true})");
+    buf.insert(buf.end(), f.begin(), f.begin() + 8);  // partial header
+
+    auto msgs = obn::tunnel_local::take_pending_wire_json(&buf);
+    CHECK(msgs.size() == 3u);
+    if (msgs.size() == 3u) {
+        CHECK(msgs[0] == R"({"cmdtype":1,"result":0})");
+        CHECK(msgs[1] == R"({"cmdtype":2})");
+        CHECK(msgs[2] == "plainbody");
+    }
+    CHECK(buf.size() == 8u);   // partial frame retained
+    CHECK(obn::tunnel_local::take_pending_wire_json(nullptr).empty());
+    buf.clear();
+    CHECK(obn::tunnel_local::take_pending_wire_json(&buf).empty());
+}
+
+static void test_delete_and_download_variants()
+{
+    const std::string del = obn::tunnel_local::build_file_delete_abi(
+        7, "emmc", "old.gcode.3mf");
+    CHECK(del.find("\"cmdtype\":3") != std::string::npos);
+    CHECK(del.find("\"sequence\":7") != std::string::npos);
+    CHECK(del.find("\"storage\":\"emmc\"") != std::string::npos);
+    CHECK(del.find("old.gcode.3mf") != std::string::npos);
+    const std::string del_nostorage =
+        obn::tunnel_local::build_file_delete_abi(7, "", "old.gcode.3mf");
+    CHECK(del_nostorage.find("\"storage\"") == std::string::npos);
+
+    const std::string dl = obn::tunnel_local::build_file_download_abi(
+        9, "mem:/26", 4096, "/tmp/out.bin");
+    CHECK(dl.find("\"target_path\":\"/tmp/out.bin\"") != std::string::npos);
+    CHECK(dl.find("\"offset\":4096") != std::string::npos);
+}
+
+static void test_ability_nested_and_other_keys()
+{
+    using obn::tunnel_local::parse_ability_reply_to_ft_json;
+    CHECK(parse_ability_reply_to_ft_json("not json").empty());
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":2,"reply":{"storage":["emmc"]}})").empty());
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":[]})").empty());
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":{}})").empty());
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":{"storage_list":["sdcard"]}})")
+          == "[\"sdcard\"]");
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":{"storages":["usb"]}})")
+          == "[\"usb\"]");
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":{"ability":{"upload_storage":["emmc"],)"
+              R"("storage":["emmc","udisk"]}}})") == "[\"emmc\"]");
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":{"ability":{"storage":["emmc","udisk"]}}})")
+          == "[\"emmc\",\"udisk\"]");
+    CHECK(parse_ability_reply_to_ft_json(
+              R"({"result":0,"reply":{"ability":{"storage":["a\"b"]}}})")
+          == "[\"a\\\"b\"]");
+}
+
+static void test_session_note()
+{
+    obn::tunnel_local::Session s(11);
+    CHECK(s.phase() == obn::tunnel_local::HandshakePhase::NotStarted);
+    CHECK(s.handshake_note() == "rx=0 bytes");
+}
+
 int main()
 {
     test_frame_header();
@@ -232,6 +386,12 @@ int main()
     test_build_sub_file_abi();
     test_build_list_info_abi();
     test_upload_init_reply_bounds();
+    test_wrap_and_binary_helpers();
+    test_split_json_prefix_variants();
+    test_pending_frames_and_reply_json();
+    test_delete_and_download_variants();
+    test_ability_nested_and_other_keys();
+    test_session_note();
     if (fail_count) {
         std::fprintf(stderr, "%d test(s) failed\n", fail_count);
         return 1;
