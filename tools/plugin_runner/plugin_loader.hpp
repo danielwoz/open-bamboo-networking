@@ -13,7 +13,7 @@ namespace obn::plugin_runner {
 // 1:1 — the per-ABI snapshots under tools/abi_snapshot/v<MM.mm.pp>/
 // NetworkAgent.hpp are the canonical record. Only the subset we
 // actually call is declared.
-using func_check_debug_consistent     = int (*)(void* agent);
+using func_check_debug_consistent     = bool (*)(bool is_debug);
 using func_get_version                = std::string (*)();
 using func_create_agent               = void* (*)(std::string log_dir);
 using func_destroy_agent              = int (*)(void* agent);
@@ -107,6 +107,13 @@ struct ProbeBBLModelTask {
     std::string model_id;
     std::string model_name;
     std::string profile_name;
+    // Studio 02.09.02 BBLModelTask carries four further strings after the
+    // documented fields; stock get_subtask writes them, so the harness
+    // object must reserve the full layout.
+    std::string design_title;
+    std::string title;
+    std::string instance_title;
+    std::string create_client;
 };
 using func_get_subtask = int (*)(void* agent, ProbeBBLModelTask* task,
                                  std::function<void(ProbeBBLModelTask*)> cb);
