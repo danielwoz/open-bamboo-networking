@@ -682,6 +682,40 @@ static int test_agent_cloud_del_subscribe_preserves_lan_latch()
 
 // Logged-out user_logout(false) polls must not discard fetched app-cert
 // material; an actual logged-in logout resets the latch and drops the override.
+static int test_logout_only_clears_app_cert_material_when_logged_in()
+{
+    TestDir td;
+    td.load_config(1, true, /*stock_parity=*/true);
+    td.write_slicer_cert_crl();
+    const std::string cert = slurp_file((td.dir / "slicer_cert.pem").string());
+    const std::string crl  = slurp_file((td.dir / "slicer_crl.pem").string());
+    CHECK(!cert.empty() && !crl.empty());
+    CHECK(obn::signing::apply_app_cert_status(cert, crl));
+    // Remove the configured CRL so the override is distinguishable from the
+    // configured fallback when the override is cleared.
+    fs::remove(td.dir / "slicer_crl.pem");
+    CHECK(obn::signing::slicer_crl_pem() == crl);
+
+    {
+        obn::Agent a(td.dir.string());
+        a.set_config_dir(td.dir.string());
+        CHECK(!a.user_logged_in());
+        a.clear_session();   // logged-out user_logout(false) poll path
+        CHECK(obn::signing::slicer_crl_pem() == crl);
+    }
+
+    td.seed_auth("1234567890", "synthetic-token");
+    {
+        obn::Agent b(td.dir.string());
+        b.set_config_dir(td.dir.string());
+        CHECK(b.user_logged_in());
+        b.clear_session();   // actual logout
+        CHECK(!b.user_logged_in());
+        CHECK(obn::signing::slicer_crl_pem().empty());
+    }
+    return 0;
+}
+
 int main()
 {
     std::signal(SIGPIPE, SIG_IGN);
@@ -701,6 +735,8 @@ int main()
          test_agent_stock_parity_provision_reconnect},
         {"agent_cloud_del_subscribe_preserves_lan_latch",
          test_agent_cloud_del_subscribe_preserves_lan_latch},
+        {"logout_only_clears_app_cert_material_when_logged_in",
+         test_logout_only_clears_app_cert_material_when_logged_in},
     };
     for (const auto& c : cases) {
         const int rc = c.fn();
