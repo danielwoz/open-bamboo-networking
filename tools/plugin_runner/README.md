@@ -39,11 +39,31 @@ dependency.
 | [`plugin_loader.{hpp,cpp}`](plugin_loader.hpp) | `dlopen` + `dlsym` for the ~30 entry points we use |
 | [`print_params_io.{hpp,cpp}`](print_params_io.hpp) | JSON ↔ `BBL::PrintParams` (the `--params-json` schema) |
 | [`plugin_downloader.{hpp,cpp}`](plugin_downloader.hpp) | `libcurl` + `minizip` against Bambu's `/slicer/resource` API |
+| [`plugin_downloader_unsupported.cpp`](plugin_downloader_unsupported.cpp) | Windows: no download, `--plugin-path` only |
+| [`compat/win/`](compat/win/win_compat.hpp) | Windows: force-included POSIX shims (`dlfcn.h` on `LoadLibraryExW`, `mkdtemp`, `setenv`, `gmtime_r`) |
 
 Build artefacts land in `tools/plugin_runner/build-0xMMmmpp/` (one dir
 per ABI). Plugin downloads are cached in
 `~/.cache/obn-plugin-runner/<full-version>/libbambu_networking.so`
 (override with `--cache-dir`).
+
+### Windows (MSVC)
+
+The wrapper script is POSIX-only; on Windows configure the CMake project
+directly and pass the DLL with `--plugin-path`:
+
+```bat
+cmake -S tools\plugin_runner -B build_pr -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DOBN_ABI_VERSION_HEX=0x020902 ^
+      -DOBN_PLUGIN_RUNNER_JSON_INCLUDE=<dir containing nlohmann\json.hpp>
+cmake --build build_pr
+build_pr\plugin_runner.exe --plugin-path <dir>\bambu_networking.dll --action none ...
+```
+
+`OBN_PLUGIN_RUNNER_JSON_INCLUDE` is only needed when no `nlohmann_json`
+CMake package is installed. The process ends with `TerminateProcess`
+after its logs are flushed, so plugin static destructors never run
+against live worker threads.
 
 ## 3. CLI reference
 
