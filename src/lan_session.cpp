@@ -11,7 +11,24 @@
 #include <random>
 #include <sstream>
 
+#ifdef OBN_TESTING
+#include <atomic>
+#endif
+
 namespace obn {
+
+#ifdef OBN_TESTING
+namespace {
+std::atomic<int> g_test_lan_mqtt_port{0};
+int tested_lan_mqtt_port(int port)
+{
+    const int override_port = g_test_lan_mqtt_port.load();
+    return override_port > 0 ? override_port : port;
+}
+} // namespace
+#else
+#  define tested_lan_mqtt_port(port) (port)
+#endif
 
 namespace {
 
@@ -46,6 +63,13 @@ int map_mqtt_err(int rc)
 }
 
 } // namespace
+
+#ifdef OBN_TESTING
+void LanSession::test_set_port_override(int port)
+{
+    g_test_lan_mqtt_port.store(port);
+}
+#endif
 
 LanSession::LanSession(std::string dev_id,
                        std::string dev_ip,
@@ -155,7 +179,7 @@ int LanSession::start(ConnectedCb on_connected, MessageCb on_message)
 
     mqtt::ConnectConfig cfg;
     cfg.host                = dev_ip_;
-    cfg.port                = use_ssl_ ? 8883 : 1883;
+    cfg.port                = tested_lan_mqtt_port(use_ssl_ ? 8883 : 1883);
     cfg.username            = username_;
     cfg.password            = password_;
     cfg.use_tls             = use_ssl_;
