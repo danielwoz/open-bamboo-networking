@@ -77,9 +77,12 @@ std::string os_version();
 // X-BBL-Executable-info value. On Linux the stock plugin describes the host
 // executable (app_path from /proc/self/exe, reason "caller PC not inside main
 // module mapping", verify_result "-232", as captured from the stock Linux
-// plugin); other platforms keep the minimal {"verify_result":"0"} form.
+// plugin). On Windows with stock_parity it is the real Authenticode result of
+// the host .exe and BambuStudio.dll in the stock shape
+// (stock_identity::host_executable_info); otherwise the minimal
+// {"verify_result":"0"} form.
 // research/06.06-cloud-rest.md#x-bbl-executable-info
-const char* executable_info();
+std::string executable_info();
 
 // X-BBL-Client-ID: slicer:<user_id>:<4 lowercase hex>. The suffix is random
 // per process, matching the stock plugin's observed behavior.
