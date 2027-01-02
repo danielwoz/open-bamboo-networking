@@ -30,6 +30,11 @@ public:
     std::string model_id;
     std::string model_name;
     std::string profile_name;
+    // Fields present in Studio 02.09.02's ProjectTask.hpp.
+    std::string design_title;
+    std::string title;
+    std::string instance_title;
+    std::string create_client;
 };
 
 using obn::as_agent;
@@ -143,23 +148,49 @@ OBN_ABI int bambu_network_get_subtask(void* agent,
         return echo();
     }
 
-    const std::string url = obn::cloud::api_host(a->cloud_region())
-        + "/v1/user-service/my/task/"
-        + obn::http::url_encode(tid);
+    const std::string base = obn::cloud::api_host(a->cloud_region());
     auto hdrs = a->cloud_api_http_headers();
     OBN_INFO("get_subtask: cloud id=%s", tid.c_str());
+
+    // Stock first reads the iot-service task record to validate the id, then
+    // loads the MakerWorld-enriched task from user-service.
+    {
+        const std::string url = base + "/v1/iot-service/api/user/task/"
+                              + obn::http::url_encode(tid);
+        auto info = obn::http::get_json(url, hdrs);
+        if (!info.error.empty() || info.status_code != 200) {
+            OBN_WARN("get_subtask: info HTTP %ld err=%s",
+                     info.status_code, info.error.c_str());
+            return BAMBU_NETWORK_SUCCESS;
+        }
+        std::string perr;
+        auto iref = obn::json::parse(info.body, &perr);
+        if (!iref) {
+            OBN_WARN("get_subtask: info JSON parse: %s", perr.c_str());
+            return BAMBU_NETWORK_SUCCESS;
+        }
+        const bool valid = iref->find("job_id").as_int(0) > 0 ||
+                           !iref->find("model_id").as_string().empty();
+        if (!valid) {
+            OBN_INFO("get_subtask: id=%s not found on iot-service", tid.c_str());
+            return BAMBU_NETWORK_SUCCESS;
+        }
+    }
+
+    const std::string url = base + "/v1/user-service/my/task/"
+                          + obn::http::url_encode(tid);
     auto resp = obn::http::get_json(url, hdrs);
     if (!resp.error.empty() || resp.status_code != 200) {
         OBN_WARN("get_subtask: HTTP %ld err=%s",
                  resp.status_code, resp.error.c_str());
-        return echo();
+        return BAMBU_NETWORK_SUCCESS;
     }
 
     std::string perr;
     auto root = obn::json::parse(resp.body, &perr);
     if (!root) {
         OBN_WARN("get_subtask: JSON parse: %s", perr.c_str());
-        return echo();
+        return BAMBU_NETWORK_SUCCESS;
     }
     // Map MakerWorld camelCase → BBLModelTask (see research/07.12).
     task->job_id      = static_cast<int>(root->find("id").as_int(0));
@@ -171,8 +202,12 @@ OBN_ABI int bambu_network_get_subtask(void* agent,
         if (v.is_string()) task->model_id = v.as_string();
         else if (v.is_number()) task->model_id = std::to_string(v.as_int());
     }
-    task->model_name   = root->find("designTitle").as_string();
-    task->profile_name = root->find("title").as_string();
+    task->model_name    = root->find("designTitle").as_string();
+    task->profile_name  = root->find("title").as_string();
+    task->design_title  = root->find("designTitle").as_string();
+    task->title         = root->find("title").as_string();
+    task->instance_title = root->find("instanceTitle").as_string();
+    task->create_client = root->find("createClientType").as_string();
     OBN_INFO("get_subtask: ok id=%s design=%d instance=%d",
              tid.c_str(), task->design_id, task->instance_id);
     if (cb) cb(task);
