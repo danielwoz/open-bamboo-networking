@@ -666,3 +666,35 @@ void Client::s_on_subscribe(::mosquitto* /*m*/, void* obj, int mid,
 }
 
 } // namespace obn::mqtt
+
+#ifdef OBN_TESTING
+namespace obn::mqtt {
+
+unsigned Client::test_log_every_for(long long down_for_s)
+{
+    return log_every_for(down_for_s);
+}
+
+void Client::test_on_connect(void* obj, int rc)
+{
+    s_on_connect(nullptr, obj, rc);
+}
+
+void Client::test_on_disconnect(void* obj, int rc)
+{
+    s_on_disconnect(nullptr, obj, rc);
+}
+
+void Client::test_on_message(void* obj, const ::mosquitto_message* msg)
+{
+    s_on_message(nullptr, obj, msg);
+}
+
+void Client::test_on_subscribe(void* obj, int mid, int qos_count,
+                               const int* granted_qos)
+{
+    s_on_subscribe(nullptr, obj, mid, qos_count, granted_qos);
+}
+
+} // namespace obn::mqtt
+#endif

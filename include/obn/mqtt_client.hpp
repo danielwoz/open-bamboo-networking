@@ -99,6 +99,18 @@ public:
     // failure site so the log actually points to the underlying problem.
     static std::string detailed_err(int rc, int wsa_err = 0, int sys_errno = 0);
 
+#ifdef OBN_TESTING
+    // Test-only entry points for the callback edge cases and reconnect-watch
+    // throttling thresholds that cannot be reached deterministically through
+    // libmosquitto alone.
+    static unsigned test_log_every_for(long long down_for_s);
+    static void test_on_connect(void* obj, int rc);
+    static void test_on_disconnect(void* obj, int rc);
+    static void test_on_message(void* obj, const ::mosquitto_message* msg);
+    static void test_on_subscribe(void* obj, int mid, int qos_count,
+                                  const int* granted_qos);
+#endif
+
 private:
     static void s_on_connect(::mosquitto* m, void* obj, int rc);
     static void s_on_disconnect(::mosquitto* m, void* obj, int rc);
