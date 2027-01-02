@@ -85,16 +85,32 @@ std::string base64_encode(const unsigned char* data, std::size_t len);
 // Derived from the leaf of slicer_cert.pem:
 //   lowercase_hex(serial) + issuer_RFC2253  (no separator).
 // Returns empty string when the cert is absent or unparseable.
-const std::string& slicer_cert_id();
+std::string slicer_cert_id();
 
 // Returns the value for the HTTP `x-bbl-app-certification-id` header used on
 // secured-printer REST writes (e.g. POST /my/task). DIFFERENT serialization
 // from slicer_cert_id(): `issuer_RFC2253 + ":" + serial.lower()`, from the
 // same leaf. Returns "" when the cert is absent or unparseable.
-const std::string& app_certification_id();
+std::string app_certification_id();
+
+// Application leaf CN (the plaintext segment used in the cloud app-cert
+// status path /user/applications/<id>/status). Empty when absent/unparseable.
+std::string app_cert_leaf_cn();
+
+// Applies a fresh app cert chain + CRL fetched from the cloud status endpoint.
+// Both PEMs must parse; the runtime override wins over config_dir files and
+// invalidates cached cert ids/PoP values. Returns false (keeping the previous
+// material) when either PEM is missing or invalid.
+bool apply_app_cert_status(const std::string& cert_pem, const std::string& crl_pem);
+
+// Drops the runtime override installed by apply_app_cert_status() and
+// invalidates cached cert ids, so slicer_cert_pem()/slicer_crl_pem() fall
+// back to the configured files again.
+void clear_app_cert_override();
 
 // PEM chain of the slicer (app) certificate matching slicer_key.pem, read
-// from config_dir/slicer_cert.pem (or obn.conf slicer_cert_pem). Source of
+// from config_dir/slicer_cert.pem (or obn.conf slicer_cert_pem), or the
+// runtime override applied from the cloud status endpoint. Source of
 // MQTT/HTTP cert_id and of security.app_cert_install. "" when absent.
 std::string slicer_cert_pem();
 

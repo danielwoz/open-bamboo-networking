@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdint>
+#include <ctime>
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
@@ -251,6 +252,90 @@ static bool write_test_slicer_cert(const char* path, EVP_PKEY* key)
     std::fclose(f);
     X509_free(cert);
     return ok == 1;
+}
+
+static std::string read_text_file(const std::string& path)
+{
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return {};
+    std::string out;
+    char buf[4096];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+        out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+
+// Self-signed leaf with a different CN and serial, used as runtime override.
+static bool write_override_cert(const char* path, EVP_PKEY* key)
+{
+    X509* cert = X509_new();
+    if (!cert) return false;
+    if (X509_set_version(cert, 2) != 1) { X509_free(cert); return false; }
+    ASN1_INTEGER_set(X509_get_serialNumber(cert), 2);
+
+    X509_NAME* name = X509_NAME_new();
+    if (!name) { X509_free(cert); return false; }
+    bool ok = X509_NAME_add_entry_by_txt(
+        name, "CN", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>("OVERRIDE-CN"),
+        -1, -1, 0) == 1;
+    if (ok) {
+        ok = X509_set_subject_name(cert, name) == 1 &&
+             X509_set_issuer_name(cert, name) == 1;
+    }
+    X509_NAME_free(name);
+    if (!ok ||
+        !X509_gmtime_adj(X509_getm_notBefore(cert), 0) ||
+        !X509_gmtime_adj(X509_getm_notAfter(cert), 60 * 60 * 24) ||
+        X509_set_pubkey(cert, key) != 1 ||
+        X509_sign(cert, key, EVP_sha256()) == 0) {
+        X509_free(cert);
+        return false;
+    }
+
+    FILE* f = std::fopen(path, "w");
+    if (!f) { X509_free(cert); return false; }
+    const int wrote = PEM_write_X509(f, cert);
+    std::fclose(f);
+    X509_free(cert);
+    return wrote == 1;
+}
+
+// Synthetic CRL for the override cert, signed with the test key.
+static bool make_crl_for_cert(const char* cert_path, const char* crl_path,
+                              EVP_PKEY* key)
+{
+    FILE* f = std::fopen(cert_path, "r");
+    X509* cert = f ? PEM_read_X509(f, nullptr, nullptr, nullptr) : nullptr;
+    if (f) std::fclose(f);
+    if (!cert) return false;
+    X509_CRL* crl = X509_CRL_new();
+    bool ok = false;
+    if (crl) {
+        const std::time_t now = std::time(nullptr);
+        X509_CRL_set_version(crl, 2);
+        X509_CRL_set_issuer_name(crl, X509_get_subject_name(cert));
+        ASN1_TIME* last = ASN1_TIME_set(nullptr, now - 3600);
+        ASN1_TIME* next = ASN1_TIME_set(nullptr, now + 86400);
+        X509_CRL_set1_lastUpdate(crl, last);
+        X509_CRL_set1_nextUpdate(crl, next);
+        ASN1_TIME_free(last);
+        ASN1_TIME_free(next);
+        ok = X509_CRL_sign(crl, key, EVP_sha256()) > 0;
+        if (ok) {
+            FILE* cf = std::fopen(crl_path, "w");
+            if (!cf) { ok = false; }
+            else {
+                ok = PEM_write_X509_CRL(cf, crl) == 1;
+                std::fclose(cf);
+            }
+        }
+    }
+    if (crl) X509_CRL_free(crl);
+    X509_free(cert);
+    return ok;
 }
 
 static int test_sign_alg_and_ver()
@@ -655,6 +740,38 @@ static int test_payload_header_sibling_is_dropped()
     return 0;
 }
 
+static int test_clear_app_cert_override_fallback(const std::string& fallback_cert_path)
+{
+    const std::string fallback_cert = obn::signing::slicer_cert_pem();
+    CHECK(fallback_cert == read_text_file(fallback_cert_path));
+    CHECK(obn::signing::app_cert_leaf_cn() == "GLOF3813734089.bambulab.com");
+
+    const std::string ov_cert_path = fallback_cert_path + ".override.crt";
+    const std::string ov_crl_path  = fallback_cert_path + ".override.crl";
+    CHECK(write_override_cert(ov_cert_path.c_str(), g_test_key));
+    CHECK(make_crl_for_cert(ov_cert_path.c_str(), ov_crl_path.c_str(), g_test_key));
+    const std::string ov_cert = read_text_file(ov_cert_path);
+    const std::string ov_crl  = read_text_file(ov_crl_path);
+    CHECK(!ov_cert.empty());
+    CHECK(!ov_crl.empty());
+
+    CHECK(obn::signing::apply_app_cert_status(ov_cert, ov_crl));
+    CHECK(obn::signing::slicer_cert_pem() == ov_cert);
+    CHECK(obn::signing::slicer_crl_pem() == ov_crl);
+    CHECK(obn::signing::app_cert_leaf_cn() == "OVERRIDE-CN");
+
+    // Clearing drops the runtime override and invalidates the cached ids, so
+    // the configured fallback material is returned again.
+    obn::signing::clear_app_cert_override();
+    CHECK(obn::signing::slicer_cert_pem() == fallback_cert);
+    CHECK(obn::signing::slicer_crl_pem().empty());
+    CHECK(obn::signing::app_cert_leaf_cn() == "GLOF3813734089.bambulab.com");
+
+    unlink(ov_cert_path.c_str());
+    unlink(ov_crl_path.c_str());
+    return 0;
+}
+
 namespace obn::config {
     Settings& test_settings();
     std::string& test_dir();
@@ -734,6 +851,7 @@ int main()
     if (test_trailing_sibling_reconstruction() != 0) rc = 1;
     if (test_upgrade_confirm_is_signed() != 0) rc = 1;
     if (test_payload_header_sibling_is_dropped() != 0) rc = 1;
+    if (test_clear_app_cert_override_fallback(cert_path) != 0) rc = 1;
 
     if (rc == 0) std::cout << "signing_test: ok\n";
 
