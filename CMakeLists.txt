@@ -1585,23 +1585,25 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
             set_tests_properties(wire_${_name} PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         endforeach()
     endif()
+endif()
 
-
-    # ABI surface integration test: links the built bambu_networking shared
-    # library and invokes every exported bambu_network_* / ft_* entry point
-    # against an in-test loopback HTTP mock. Requires POSIX sockets.
-    # Pinned to the 02.09.02 ABI it was captured against: it exercises types and
-    # endpoints introduced across several ABI versions and asserts the 02.09.02
-    # version string, so it is only built when that is the ABI under test.
-    if(NOT WIN32 AND OBN_ABI_VERSION_HEX STREQUAL "0x020902")
-        find_package(Threads REQUIRED)
-        add_executable(abi_surface_test tests/abi_surface_test.cpp)
-        target_include_directories(abi_surface_test PRIVATE include)
-        target_compile_definitions(abi_surface_test PRIVATE
-            ABI_VERSION=${OBN_ABI_VERSION_HEX})
-        target_link_libraries(abi_surface_test PRIVATE
-            bambu_networking Threads::Threads ${CMAKE_DL_LIBS})
-        add_test(NAME abi_surface COMMAND abi_surface_test)
-        set_tests_properties(abi_surface PROPERTIES RUN_SERIAL TRUE)
+# ABI surface integration test: links the built bambu_networking shared
+# library and invokes every exported bambu_network_* / ft_* entry point
+# against an in-test loopback HTTP mock (POSIX sockets or Winsock2).
+# Pinned to the 02.09.02 ABI it was captured against: it exercises types and
+# endpoints introduced across several ABI versions and asserts the 02.09.02
+# version string, so it is only built when that is the ABI under test.
+if(OBN_BUILD_TESTS AND OBN_ABI_VERSION_HEX STREQUAL "0x020902")
+    find_package(Threads REQUIRED)
+    add_executable(abi_surface_test tests/abi_surface_test.cpp)
+    target_include_directories(abi_surface_test PRIVATE include)
+    target_compile_definitions(abi_surface_test PRIVATE
+        ABI_VERSION=${OBN_ABI_VERSION_HEX})
+    target_link_libraries(abi_surface_test PRIVATE
+        bambu_networking Threads::Threads ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(abi_surface_test PRIVATE ws2_32)
     endif()
+    add_test(NAME abi_surface COMMAND abi_surface_test)
+    set_tests_properties(abi_surface PROPERTIES RUN_SERIAL TRUE)
 endif()
