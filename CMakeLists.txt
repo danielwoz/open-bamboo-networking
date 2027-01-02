@@ -917,6 +917,41 @@ if(OBN_BUILD_TESTS)
             ws2_32 crypt32 secur32 bcrypt iphlpapi wintrust)
     endif()
     add_test(NAME stock_identity COMMAND stock_identity_test)
+
+    # Library sources the in-process test drivers link directly.
+    set(OBN_TEST_CORE_SOURCES
+        src/agent.cpp
+        src/auth.cpp
+        src/camera_url.cpp
+        src/cert_store.cpp
+        src/config.cpp
+        src/cloud_auth.cpp
+        src/cloud_presets.cpp
+        src/cloud_print.cpp
+        src/cloud_session.cpp
+        src/cover_cache.cpp
+        src/cover_server.cpp
+        src/ftps.cpp
+        src/http_client.cpp
+        src/stock_identity.cpp
+        src/json_lite.cpp
+        src/lan_session.cpp
+        src/lan_tls.cpp
+        src/log.cpp
+        src/mqtt_client.cpp
+        src/print_job.cpp
+        src/print_job_naming.cpp
+        src/print_params_ftp_prefs.cpp
+        src/os_compat.cpp
+        src/state.cpp
+        src/signing.cpp
+        src/ssdp.cpp
+        src/tls_dial.cpp
+        src/tunnel_local.cpp
+        src/tunnel_upload.cpp
+        src/model_metadata.cpp
+        src/zip_read.cpp
+        ${OBN_CLOUD_CA_SOURCES})
 endif()
 if(OBN_BUILD_TESTS AND NOT WIN32)
 
@@ -1130,41 +1165,6 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
             ENABLE_EXPORTS ON)
     endif()
 
-    # Agent and its transitive deps: the tests below exercise pure helpers,
-    # but those live in translation units that reference the agent, so the
-    # whole core has to be linked in.
-    set(OBN_TEST_CORE_SOURCES
-        src/agent.cpp
-        src/auth.cpp
-        src/camera_url.cpp
-        src/cert_store.cpp
-        src/config.cpp
-        src/cloud_auth.cpp
-        src/cloud_presets.cpp
-        src/cloud_print.cpp
-        src/cloud_session.cpp
-        src/cover_cache.cpp
-        src/cover_server.cpp
-        src/ftps.cpp
-        src/http_client.cpp
-        src/stock_identity.cpp
-        src/json_lite.cpp
-        src/lan_session.cpp
-        src/lan_tls.cpp
-        src/log.cpp
-        src/mqtt_client.cpp
-        src/print_job.cpp
-        src/print_job_naming.cpp
-        src/print_params_ftp_prefs.cpp
-        src/os_compat.cpp
-        src/state.cpp
-        src/signing.cpp
-        src/ssdp.cpp
-        src/tls_dial.cpp
-        src/tunnel_local.cpp
-        src/tunnel_upload.cpp
-        src/model_metadata.cpp
-        src/zip_read.cpp)
 
     # Pure-function tests for cloud_print.cpp (ams_mapping2_for_cloud,
     # build_task_body). OBN_TESTING promotes the anonymous-namespace
@@ -1551,40 +1551,6 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
     target_include_directories(model_metadata_test PRIVATE include)
     target_link_libraries(model_metadata_test PRIVATE ZLIB::ZLIB)
     add_test(NAME model_metadata COMMAND model_metadata_test)
-
-
-    # Wire-compliance harness: drives the library against golden traces
-    # captured from the stock plugin (tests/wire-fixtures) with in-process
-    # cloud/printer mocks and asserts the emitted wire contract.
-    # Pinned to the 02.09.02 ABI the fixtures were captured against: the library
-    # emits different fields across ABIs, so a capture is only a valid wire
-    # contract for its own ABI. Built and replayed only when that is the ABI.
-    if(OBN_BUILD_TESTS AND NOT WIN32 AND OBN_ABI_VERSION_HEX STREQUAL "0x020902")
-        find_package(Threads REQUIRED)
-        add_executable(wire_compliance_test
-            tests/wire_compliance_test.cpp
-            tests/lan_mocks.hpp
-            src/cloud_filament.cpp
-            ${OBN_TEST_CORE_SOURCES})
-        target_include_directories(wire_compliance_test PRIVATE include ${OBN_GENERATED_DIR})
-        target_compile_definitions(wire_compliance_test PRIVATE
-            OBN_VERSION_STRING="${OBN_VERSION}"
-            OBN_PROJECT_VERSION_STRING="${OBN_PROJECT_VERSION_STRING}"
-            ABI_VERSION=${OBN_ABI_VERSION_HEX}
-            OBN_TESTING)
-        target_link_libraries(wire_compliance_test PRIVATE
-            obn_mosquitto_iface obn_curl_iface
-            OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
-        file(GLOB_RECURSE OBN_WIRE_FIXTURES
-             "${CMAKE_CURRENT_SOURCE_DIR}/tests/wire-fixtures/*/flow.json")
-        foreach(_fx ${OBN_WIRE_FIXTURES})
-            file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/tests/wire-fixtures" "${_fx}")
-            string(REPLACE "/flow.json" "" _rel "${_rel}")
-            string(REPLACE "/" "_" _name "${_rel}")
-            add_test(NAME wire_${_name} COMMAND wire_compliance_test "${_fx}")
-            set_tests_properties(wire_${_name} PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
-        endforeach()
-    endif()
 endif()
 
 # ABI surface integration test: links the built bambu_networking shared
@@ -1606,4 +1572,46 @@ if(OBN_BUILD_TESTS AND OBN_ABI_VERSION_HEX STREQUAL "0x020902")
     endif()
     add_test(NAME abi_surface COMMAND abi_surface_test)
     set_tests_properties(abi_surface PROPERTIES RUN_SERIAL TRUE)
+endif()
+
+# Wire-compliance harness: drives the library against golden traces
+# captured from the stock plugin (tests/wire-fixtures) with in-process
+# cloud/printer mocks and asserts the emitted wire contract.
+# Pinned to the 02.09.02 ABI the fixtures were captured against: the library
+# emits different fields across ABIs, so a capture is only a valid wire
+# contract for its own ABI. Built and replayed only when that is the ABI.
+if(OBN_BUILD_TESTS AND OBN_ABI_VERSION_HEX STREQUAL "0x020902")
+    find_package(Threads REQUIRED)
+    add_executable(wire_compliance_test
+        tests/wire_compliance_test.cpp
+        tests/lan_mocks.hpp
+        src/cloud_filament.cpp
+        ${OBN_TEST_CORE_SOURCES})
+    target_include_directories(wire_compliance_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(wire_compliance_test PRIVATE
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        OBN_PROJECT_VERSION_STRING="${OBN_PROJECT_VERSION_STRING}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX}
+        OBN_TESTING)
+    target_link_libraries(wire_compliance_test PRIVATE
+        obn_mosquitto_iface obn_curl_iface
+        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+    # Each OS replays the fixtures captured from its own stock plugin:
+    # identity headers differ per OS.
+    if(WIN32)
+        target_link_libraries(wire_compliance_test PRIVATE
+            ws2_32 crypt32 secur32 bcrypt iphlpapi wintrust)
+        set(_obn_fixture_os windows)
+    else()
+        set(_obn_fixture_os linux)
+    endif()
+    file(GLOB_RECURSE OBN_WIRE_FIXTURES
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/wire-fixtures/${_obn_fixture_os}/*/flow.json")
+    foreach(_fx ${OBN_WIRE_FIXTURES})
+        file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/tests/wire-fixtures" "${_fx}")
+        string(REPLACE "/flow.json" "" _rel "${_rel}")
+        string(REPLACE "/" "_" _name "${_rel}")
+        add_test(NAME wire_${_name} COMMAND wire_compliance_test "${_fx}")
+        set_tests_properties(wire_${_name} PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    endforeach()
 endif()

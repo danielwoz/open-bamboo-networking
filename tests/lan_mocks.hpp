@@ -18,17 +18,14 @@
 
 #pragma once
 
+#include "test_net_compat.hpp"   // POSIX sockets or Winsock2
+
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cctype>
@@ -117,19 +114,19 @@ inline bool make_self_signed(std::string& cert_pem, std::string& key_pem,
 // Small socket helpers.
 // ---------------------------------------------------------------------------
 inline int make_listener(int& out_port, int wanted_port = 0) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int fd = testnet::open_socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    testnet::set_opt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     a.sin_port = htons((uint16_t)wanted_port);
-    if (::bind(fd, (sockaddr*)&a, sizeof a) < 0) { ::close(fd); return -1; }
+    if (::bind(fd, (sockaddr*)&a, sizeof a) < 0) { testnet::close_socket(fd); return -1; }
     socklen_t len = sizeof a;
     ::getsockname(fd, (sockaddr*)&a, &len);
     out_port = ntohs(a.sin_port);
-    if (::listen(fd, 16) < 0) { ::close(fd); return -1; }
+    if (::listen(fd, 16) < 0) { testnet::close_socket(fd); return -1; }
     return fd;
 }
 
@@ -139,7 +136,7 @@ inline bool recv_line_plain(int fd, std::string& line) {
     line.clear();
     char ch;
     while (true) {
-        ssize_t n = ::recv(fd, &ch, 1, 0);
+        ssize_t n = testnet::recv_bytes(fd, &ch, 1, 0);
         if (n <= 0) return !line.empty();
         if (ch == '\n') {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -176,7 +173,7 @@ inline void send_ssl_str(SSL* ssl, const std::string& s) {
 inline void send_all_plain(int fd, const uint8_t* data, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = ::send(fd, data + off, len - off, 0);
+        ssize_t n = testnet::send_bytes(fd, data + off, len - off, 0);
         if (n <= 0) return;
         off += (size_t)n;
     }
@@ -213,7 +210,7 @@ public:
         fd_ = make_listener(port_);
         if (fd_ >= 0) {
             timeval tv{0, 200000};
-            ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            testnet::set_rcvtimeo(fd_, tv);
             th_ = std::thread([this] { loop(); });
         }
     }
@@ -226,7 +223,7 @@ public:
             std::lock_guard<std::mutex> lk(workers_mu_);
             for (auto& t : workers_) if (t.joinable()) t.join();
         }
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
         if (ctx_) SSL_CTX_free(ctx_);
     }
 
@@ -312,7 +309,7 @@ public:
 private:
     void loop() {
         while (!stop_) {
-            int c = ::accept(fd_, nullptr, nullptr);
+            int c = testnet::accept_socket(fd_);
             if (c < 0) continue;
             std::lock_guard<std::mutex> lk(workers_mu_);
             workers_.emplace_back([this, c] { handle_control(c); });
@@ -321,12 +318,12 @@ private:
 
     void handle_control(int c) {
         SSL* ssl = SSL_new(ctx_);
-        if (!ssl) { ::close(c); return; }
+        if (!ssl) { testnet::close_socket(c); return; }
         SSL_set_fd(ssl, c);
         if (SSL_accept(ssl) <= 0) {
             std::fprintf(stderr, "FtpsMock: control SSL_accept failed\n");
             SSL_free(ssl);
-            ::close(c);
+            testnet::close_socket(c);
             return;
         }
 
@@ -453,12 +450,12 @@ private:
         close_data_listener(data_listen_fd);
         SSL_shutdown(ssl);
         SSL_free(ssl);
-        ::close(c);
+        testnet::close_socket(c);
     }
 
     void handle_stor(const std::string& name, int data_listen_fd, bool prot_private) {
         if (data_listen_fd < 0) return;
-        int dc = ::accept(data_listen_fd, nullptr, nullptr);
+        int dc = testnet::accept_socket(data_listen_fd);
         if (dc < 0) {
             std::fprintf(stderr, "FtpsMock: data accept failed\n");
             return;
@@ -467,7 +464,7 @@ private:
         // clear it so SSL_read blocks until the real EOF and never truncates a
         // multi-record upload mid-transfer.
         struct timeval no_to{0, 0};
-        ::setsockopt(dc, SOL_SOCKET, SO_RCVTIMEO, &no_to, sizeof no_to);
+        testnet::set_rcvtimeo(dc, no_to);
 
         EVP_MD_CTX* md = EVP_MD_CTX_new();
         EVP_DigestInit_ex(md, EVP_md5(), nullptr);
@@ -483,7 +480,7 @@ private:
                     SSL_free(dssl);
                     dssl = nullptr;
                     EVP_MD_CTX_free(md);
-                    ::close(dc);
+                    testnet::close_socket(dc);
                     return;
                 }
             }
@@ -494,7 +491,7 @@ private:
         while (true) {
             int n;
             if (dssl) n = SSL_read(dssl, buf, sizeof buf);
-            else      n = (int)::recv(dc, buf, sizeof buf, 0);
+            else      n = (int)testnet::recv_bytes(dc, buf, sizeof buf, 0);
             if (n <= 0) {
                 // A recv timeout (SO_RCVTIMEO inherited from the listener) shows up
                 // as SSL_ERROR_SYSCALL/EAGAIN or a bare EAGAIN — that is "no data
@@ -504,7 +501,7 @@ private:
                 int err = dssl ? SSL_get_error(dssl, n) : 0;
                 bool again = (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
                           || ((err == SSL_ERROR_SYSCALL || !dssl)
-                              && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+                              && testnet::would_block_or_intr());
                 if (again && ++idle < 500) continue;   // ~ up to seconds of stalls
                 if (n < 0 && err != SSL_ERROR_ZERO_RETURN)
                     std::fprintf(stderr, "FtpsMock: data read abnormal end ssl_err=%d errno=%d(%s) after %zu bytes\n",
@@ -522,7 +519,7 @@ private:
         EVP_MD_CTX_free(md);
 
         if (dssl) { SSL_shutdown(dssl); SSL_free(dssl); }
-        ::close(dc);
+        testnet::close_socket(dc);
 
         std::string hex = to_hex(digest, dlen);
         std::lock_guard<std::mutex> lk(mu_);
@@ -534,46 +531,46 @@ private:
     void handle_list(int data_listen_fd, bool prot_private) {
         ++list_count_;
         if (data_listen_fd < 0) return;
-        int dc = ::accept(data_listen_fd, nullptr, nullptr);
+        int dc = testnet::accept_socket(data_listen_fd);
         if (dc < 0) return;
         SSL* dssl = nullptr;
         if (prot_private) {
             dssl = SSL_new(ctx_);
             if (dssl) {
                 SSL_set_fd(dssl, dc);
-                if (SSL_accept(dssl) <= 0) { SSL_free(dssl); ::close(dc); return; }
+                if (SSL_accept(dssl) <= 0) { SSL_free(dssl); testnet::close_socket(dc); return; }
             }
         }
         std::string body;
         { std::lock_guard<std::mutex> lk(mu_); body = listing_; }
         if (dssl) SSL_write(dssl, body.data(), (int)body.size());
-        else      ::send(dc, body.data(), body.size(), 0);
+        else      testnet::send_bytes(dc, body.data(), body.size(), 0);
         if (dssl) { SSL_shutdown(dssl); SSL_free(dssl); }
-        ::close(dc);
+        testnet::close_socket(dc);
     }
 
     void handle_retr(const std::string& /*name*/, int data_listen_fd, bool prot_private) {
         if (data_listen_fd < 0) return;
-        int dc = ::accept(data_listen_fd, nullptr, nullptr);
+        int dc = testnet::accept_socket(data_listen_fd);
         if (dc < 0) return;
         SSL* dssl = nullptr;
         if (prot_private) {
             dssl = SSL_new(ctx_);
             if (dssl) {
                 SSL_set_fd(dssl, dc);
-                if (SSL_accept(dssl) <= 0) { SSL_free(dssl); ::close(dc); return; }
+                if (SSL_accept(dssl) <= 0) { SSL_free(dssl); testnet::close_socket(dc); return; }
             }
         }
         std::string body;
         { std::lock_guard<std::mutex> lk(mu_); body = retr_body_; }
         if (dssl) send_ssl_str(dssl, body);
-        else      ::send(dc, body.data(), body.size(), 0);
+        else      testnet::send_bytes(dc, body.data(), body.size(), 0);
         if (dssl) { SSL_shutdown(dssl); SSL_free(dssl); }
-        ::close(dc);
+        testnet::close_socket(dc);
     }
 
     static void close_data_listener(int& fd) {
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (fd >= 0) { testnet::close_socket(fd); fd = -1; }
     }
 
     static std::string upper(const std::string& s) {
@@ -656,7 +653,7 @@ public:
         fd_ = make_listener(port_);
         if (fd_ >= 0) {
             timeval tv{0, 200000};
-            ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            testnet::set_rcvtimeo(fd_, tv);
             th_ = std::thread([this] { loop(); });
         }
     }
@@ -669,7 +666,7 @@ public:
             std::lock_guard<std::mutex> lk(workers_mu_);
             for (auto& t : workers_) if (t.joinable()) t.join();
         }
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
         if (ctx_) SSL_CTX_free(ctx_);
     }
 
@@ -679,7 +676,7 @@ public:
 private:
     void loop() {
         while (!stop_) {
-            int c = ::accept(fd_, nullptr, nullptr);
+            int c = testnet::accept_socket(fd_);
             if (c < 0) continue;
             std::lock_guard<std::mutex> lk(workers_mu_);
             workers_.emplace_back([this, c] { handle(c); });
@@ -693,7 +690,7 @@ private:
     bool read_retryable(SSL* ssl, int r) {
         int e = SSL_get_error(ssl, r);
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return true;
-        if (e == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK))
+        if (e == SSL_ERROR_SYSCALL && testnet::would_block())
             return true;
         return false;
     }
@@ -741,11 +738,11 @@ private:
 
     void handle(int c) {
         SSL* ssl = SSL_new(ctx_);
-        if (!ssl) { ::close(c); return; }
+        if (!ssl) { testnet::close_socket(c); return; }
         SSL_set_fd(ssl, c);
         if (SSL_accept(ssl) <= 0) {
             std::fprintf(stderr, "NativeTunnelMock: SSL_accept failed\n");
-            SSL_free(ssl); ::close(c); return;
+            SSL_free(ssl); testnet::close_socket(c); return;
         }
 
         uint32_t magic = 0;
@@ -774,7 +771,7 @@ private:
         }
         SSL_shutdown(ssl);
         SSL_free(ssl);
-        ::close(c);
+        testnet::close_socket(c);
     }
 
     int fd_{-1};
@@ -801,7 +798,7 @@ public:
         fd_ = make_listener(port_, fixed_port);
         if (fd_ >= 0) {
             timeval tv{0, 200000};
-            ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            testnet::set_rcvtimeo(fd_, tv);
             th_ = std::thread([this] { loop(); });
         }
     }
@@ -814,7 +811,7 @@ public:
             std::lock_guard<std::mutex> lk(workers_mu_);
             for (auto& t : workers_) if (t.joinable()) t.join();
         }
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
     }
 
     int port() const { return port_; }
@@ -836,7 +833,7 @@ public:
 private:
     void loop() {
         while (!stop_) {
-            int c = ::accept(fd_, nullptr, nullptr);
+            int c = testnet::accept_socket(fd_);
             if (c < 0) continue;
             std::lock_guard<std::mutex> lk(workers_mu_);
             workers_.emplace_back([this, c] { handle_conn(c); });
@@ -847,10 +844,10 @@ private:
         std::string buf;
         while (!stop_) {
             char tmp[4096];
-            ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            ssize_t n = testnet::recv_bytes(c, tmp, sizeof tmp, 0);
             if (n <= 0) {
                 // treat as closed; but honor recv timeout by retrying while open
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (n < 0 && testnet::would_block()) {
                     if (stop_) break;
                     continue;
                 }
@@ -875,13 +872,13 @@ private:
                 const uint8_t* vh = (const uint8_t*)buf.data() + header_len;
                 if (!handle_packet(c, byte0, vh, rem_len)) {
                     // DISCONNECT or fatal
-                    ::close(c);
+                    testnet::close_socket(c);
                     return;
                 }
                 buf.erase(0, total_len);
             }
         }
-        ::close(c);
+        testnet::close_socket(c);
     }
 
     // Returns false if the connection should be closed (DISCONNECT).
@@ -1062,7 +1059,7 @@ public:
         fd_ = lanmock::make_listener(port_, listen_port);
         if (fd_ >= 0) {
             timeval tv{0, 100000};
-            ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            testnet::set_rcvtimeo(fd_, tv);
             th_ = std::thread([this] { accept_loop(); });
         }
     }
@@ -1080,7 +1077,7 @@ public:
             std::lock_guard<std::mutex> lk(workers_mu_);
             for (auto& t : workers_) if (t.joinable()) t.join();
         }
-        if (fd_ >= 0) ::close(fd_);
+        if (fd_ >= 0) testnet::close_socket(fd_);
         if (ctx_) SSL_CTX_free(ctx_);
     }
 
@@ -1175,7 +1172,7 @@ private:
     void accept_loop()
     {
         while (!stop_.load(std::memory_order_acquire)) {
-            int c = ::accept(fd_, nullptr, nullptr);
+            int c = testnet::accept_socket(fd_);
             if (c < 0) continue;
             std::lock_guard<std::mutex> lk(workers_mu_);
             workers_.emplace_back([this, c] { serve(c); });
@@ -1399,11 +1396,11 @@ private:
     void serve(int fd)
     {
         SSL* ssl = SSL_new(ctx_);
-        if (!ssl) { ::close(fd); return; }
+        if (!ssl) { testnet::close_socket(fd); return; }
         SSL_set_fd(ssl, fd);
         if (SSL_accept(ssl) <= 0) {
             SSL_free(ssl);
-            ::close(fd);
+            testnet::close_socket(fd);
             return;
         }
         {
@@ -1466,7 +1463,7 @@ private:
         }
         SSL_shutdown(ssl);
         SSL_free(ssl);
-        ::close(fd);
+        testnet::close_socket(fd);
     }
 
     SSL_CTX* ctx_{nullptr};
