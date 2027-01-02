@@ -4,6 +4,7 @@
 #include "obn/config.hpp"
 #include "obn/json_lite.hpp"
 #include "obn/log.hpp"
+#include "obn/mqtt_seq.hpp"
 #include "obn/os_compat.hpp"
 
 #if defined(_WIN32)
@@ -202,10 +203,17 @@ std::string build_login_json(const std::string& timezone,
                          : country_code;
     if (api.empty() || api.back() != '/') api.push_back('/');
 
+    // Stock 02.09.02.50 numbers plugin-built frames from one per-process
+    // counter; the bind-detect probe before this login frame consumes the
+    // preceding ids. Keep the historical 20001 in the default mode.
+    const std::string seq = obn::config::current().stock_parity
+                                ? obn::next_mqtt_seq_id()
+                                : std::string{"20001"};
+
     std::ostringstream os;
     os << "{\"login\":{"
        << "\"command\":\"login\","
-       << "\"sequence_id\":\"20001\","
+       << "\"sequence_id\":" << obn::json::escape(seq) << ','
        << "\"apix\":" << obn::json::escape(api) << ','
        << "\"base_domain\":" << obn::json::escape(base_domain) << ','
        << "\"iot\":" << obn::json::escape(api + "v1") << ','
@@ -281,8 +289,16 @@ int detect(const std::string& dev_ip, BBL::detectResult& out, int timeout_ms)
         return BAMBU_NETWORK_ERR_BIND_SOCKET_CONNECT_FAILED;
     }
 
-    const std::string req =
-        encode_frame(R"({"login":{"command":"detect","sequence_id":"20000"}})");
+    // Stock 02.09.02.50 draws this plugin-built frame from the same
+    // per-process counter as app-cert provisioning, so the detect probe
+    // consumes 20000 and a later app_cert_list starts at 20001. Keep the
+    // historical fixed 20000 in the default mode.
+    const std::string seq = obn::config::current().stock_parity
+                                ? obn::next_mqtt_seq_id()
+                                : std::string{"20000"};
+    const std::string req = encode_frame(
+        std::string("{\"login\":{\"command\":\"detect\",\"sequence_id\":\"") +
+        seq + "\"}}");
     if (req.empty() || !send_all(fd, req, timeout_ms)) {
         obn::os::close_socket(fd);
         out.result_msg = "publish login request failed";
