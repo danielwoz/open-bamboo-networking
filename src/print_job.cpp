@@ -33,12 +33,50 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
 
+#include <openssl/evp.h>
+
 namespace obn::print_job {
+
+std::string md5_file_hex_upper(const std::string& path)
+{
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return {};
+
+    std::unique_ptr<EVP_MD_CTX, void(*)(EVP_MD_CTX*)> ctx(
+        EVP_MD_CTX_new(),
+        [](EVP_MD_CTX* c) { if (c) EVP_MD_CTX_free(c); });
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_md5(), nullptr) != 1)
+        return {};
+
+    char buf[64 * 1024];
+    while (ifs) {
+        ifs.read(buf, sizeof(buf));
+        const auto n = ifs.gcount();
+        if (n > 0 &&
+            EVP_DigestUpdate(ctx.get(), buf, static_cast<std::size_t>(n)) != 1)
+            return {};
+    }
+    if (!ifs.eof()) return {};
+
+    unsigned char digest[EVP_MAX_MD_SIZE] = {};
+    unsigned len = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest, &len) != 1 || len == 0)
+        return {};
+
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string hex(len * 2, '\0');
+    for (unsigned i = 0; i < len; ++i) {
+        hex[2 * i    ] = kHex[(digest[i] >> 4) & 0xF];
+        hex[2 * i + 1] = kHex[ digest[i]       & 0xF];
+    }
+    return hex;
+}
 
 std::string format_upload_info(std::uint64_t sent, std::uint64_t total)
 {
@@ -428,12 +466,12 @@ std::string build_project_file_json_impl(const BBL::PrintParams& p,
     // hardcode `"0"` because the underlying field doesn't exist yet.
     // So we emit unconditionally and gate only the *value* on the ABI
     // bound that introduced `task_timelapse_use_internal`.
-    int cfg_bits = 0;
-    if (p.task_ext_change_assist) cfg_bits |= 1;
+    int cfg_bits = opts.cfg_base;
+    if (p.task_ext_change_assist) cfg_bits += 1;
 #if ABI_VERSION >= 0x020503
     if (p.task_timelapse_use_internal &&
         !obn::config::current().force_timelapse_external)
-        cfg_bits |= 4;
+        cfg_bits += 4;
 #endif
     os << ",\"cfg\":\"" << cfg_bits << "\"";
 
@@ -574,15 +612,23 @@ int Agent::run_local_print_job(const BBL::PrintParams&   params,
 
     print_job::ProjectFileOpts opts;
     opts.file_path = stored_path;
-    if (print_job::use_brtc_cache_upload(params)) {
+    if (brtc) {
         opts.url = print_job::build_brtc_emmc_url(remote_name);
+        // Stock local_print over the :6000/emmc tunnel sets cfg base 10.
+        opts.cfg_base = 10;
     } else {
         opts.url = print_job::build_ftp_url(stored_path);
+        // Stock local_print over FTPS sets cfg base 20.
+        opts.cfg_base = 20;
     }
-    // Stock 02.05.00–02.08.02 always emits the literal "from_sd_card",
-    // even on the FTPS local_print path and even when ftp_file_md5 is
-    // filled in. A real file hash never appeared in any captured frame.
-    opts.md5 = "from_sd_card";
+    opts.md5 = print_job::md5_file_hex_upper(params.filename);
+    if (opts.md5.empty()) {
+        OBN_ERROR("local_print: md5 %s failed", params.filename.c_str());
+        if (update_fn) update_fn(BBL::PrintingStageERROR,
+                                 BAMBU_NETWORK_ERR_FILE_NOT_EXIST,
+                                 "md5 failed");
+        return BAMBU_NETWORK_ERR_FILE_NOT_EXIST;
+    }
     std::string json = print_job::build_project_file_json(params, opts);
     OBN_DEBUG("local_print mqtt: %s", json.c_str());
 

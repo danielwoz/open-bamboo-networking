@@ -87,13 +87,19 @@ int ftp_upload(const BBL::PrintParams& p,
                std::string*            selected_remote_path = nullptr,
                int                     progress_stage = BBL::PrintingStageUpload);
 
+// Uppercase-hex MD5 of a local file, matching the digest the stock plugin
+// puts in project_file `md5` for LAN local_print and in cloud print
+// profile_print_3mf[].md5. Returns empty on I/O failure.
+std::string md5_file_hex_upper(const std::string& path);
+
 // Options controlling the project_file payload we publish over MQTT.
 // Cloud print fills in the real ids/url; LAN print uses "0" for ids
 // and brtc://emmc/, file://, or ftp:// for url.
 struct ProjectFileOpts {
     std::string file_path;    // basename or absolute path on printer FS
     std::string url;          // brtc://emmc/, file://, ftp://, or presigned https
-    std::string md5;          // stock emits the literal "from_sd_card"
+    std::string md5;          // local_print: real file MD5; sdcard_print: "from_sd_card"
+    int         cfg_base{0};  // 10 for brtc://emmc local_print, 20 for FTPS local_print, 0 otherwise
     std::string project_id{"0"};
     std::string profile_id{"0"};
     std::string task_id{"0"};
