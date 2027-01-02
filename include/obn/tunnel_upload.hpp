@@ -124,4 +124,10 @@ ConnectParams connect_params_from_print(const std::string& dev_ip,
                                         const std::string& dev_id,
                                         const std::string& password);
 
+#ifdef OBN_TESTING
+// Test-only override for the TLS tunnel port dialled by upload_file().
+// 0 restores the caller-supplied :6000 port.
+void test_set_port_override(int port);
+#endif
+
 } // namespace obn::tunnel_upload

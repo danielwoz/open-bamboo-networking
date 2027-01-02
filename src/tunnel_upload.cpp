@@ -29,7 +29,29 @@
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 
+#ifdef OBN_TESTING
+#include <atomic>
+#endif
+
 namespace obn::tunnel_upload {
+
+#ifdef OBN_TESTING
+namespace {
+std::atomic<int> g_test_tunnel_port{0};
+int tested_tunnel_port(int port)
+{
+    const int override_port = g_test_tunnel_port.load();
+    return override_port > 0 ? override_port : port;
+}
+} // namespace
+
+void test_set_port_override(int port)
+{
+    g_test_tunnel_port.store(port);
+}
+#else
+#  define tested_tunnel_port(port) (port)
+#endif
 
 namespace {
 
@@ -1157,7 +1179,7 @@ int Connection::connect(const ConnectParams& p, std::string* err_out)
 
     const char* serial = tls_serial_for(p);
     bool dial_timeout = false;
-    if (obn::tls::dial_tls(p.dev_ip, p.port, budget_ms,
+    if (obn::tls::dial_tls(p.dev_ip, tested_tunnel_port(p.port), budget_ms,
                            &impl_->fd, &impl_->ssl, serial,
                            &dial_timeout) != 0) {
         const char* err = obn::tls::last_error();

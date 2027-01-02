@@ -11,6 +11,10 @@
 
 #include "obn/bambu_networking.hpp"
 
+#ifdef OBN_TESTING
+namespace obn::ftps { class Client; }
+#endif
+
 namespace obn::print_job {
 
 // Strip path, normalise plate_0→plate_1 in the name, ensure .gcode.3mf
@@ -110,9 +114,13 @@ std::string build_project_file_json(const BBL::PrintParams& p,
                                     const ProjectFileOpts&  opts);
 
 #ifdef OBN_TESTING
-// Test-only hook: override the printer FTPS port used by ftp_upload()
-// (0 restores the production 990/21 choice).
+// Test-only hooks: override the printer FTPS port used by ftp_upload()
+// (0 restores the production 990/21 choice) and expose the storage-path
+// helpers for direct assertions.
 void test_set_ftp_port_override(int port);
+bool test_path_under(const std::string& path, const char* prefix);
+std::string test_adjust_storage_path(obn::ftps::Client& cli,
+                                     const std::string& remote_path);
 #endif
 
 } // namespace obn::print_job

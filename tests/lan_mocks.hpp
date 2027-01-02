@@ -243,6 +243,18 @@ public:
     int  list_count() const { return list_count_.load(); }
     void set_listing(std::string l) { std::lock_guard<std::mutex> lk(mu_); listing_ = std::move(l); }
 
+    // Recorded CWD probes and accepted USER names, in wire order.
+    std::vector<std::string> cwds() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cwd_calls_;
+    }
+    std::vector<std::string> usernames() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return usernames_;
+    }
+
     // Test controls for error/cancellation paths.
     struct ReplyOverride { int code; std::string body; };
     void set_reply_override(std::string verb, int code, std::string body = "")
@@ -250,10 +262,20 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         overrides_[upper(verb)] = ReplyOverride{code, std::move(body)};
     }
+    // Like set_reply_override, but only for one command argument (e.g. a
+    // specific CWD path). This has precedence over the verb-wide override.
+    void set_reply_override_for(std::string verb, std::string arg,
+                                int code, std::string body = "")
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        arg_overrides_[upper(verb) + " " + arg] =
+            ReplyOverride{code, std::move(body)};
+    }
     void clear_reply_overrides()
     {
         std::lock_guard<std::mutex> lk(mu_);
         overrides_.clear();
+        arg_overrides_.clear();
     }
     void set_retr_body(std::string body)
     {
@@ -265,6 +287,14 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         stor_finish_code_ = code;
         stor_finish_body_ = std::move(body);
+    }
+    // Runs on the mock worker after the upload data is drained and before the
+    // STOR finish reply, so a test can mutate the local file the client will
+    // inspect next without relying on a thread race.
+    void set_after_stor_hook(std::function<void()> fn)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        after_stor_hook_ = std::move(fn);
     }
     void set_list_finish(int code, std::string body = "Directory send OK.")
     {
@@ -316,8 +346,22 @@ private:
             }
             std::string uv = upper(verb);
 
+            if (uv == "CWD") {
+                std::lock_guard<std::mutex> lk(mu_);
+                cwd_calls_.push_back(arg);
+            } else if (uv == "USER") {
+                std::lock_guard<std::mutex> lk(mu_);
+                usernames_.push_back(arg);
+            }
+
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                auto exact = arg_overrides_.find(uv + " " + arg);
+                if (exact != arg_overrides_.end()) {
+                    send_ssl_str(ssl, std::to_string(exact->second.code) + " "
+                                      + exact->second.body + "\r\n");
+                    continue;
+                }
                 auto it = overrides_.find(uv);
                 if (it != overrides_.end()) {
                     send_ssl_str(ssl, std::to_string(it->second.code) + " "
@@ -372,9 +416,12 @@ private:
                 send_ssl_str(ssl, "150 Ok to send data.\r\n");
                 handle_stor(arg, data_listen_fd, prot_private);
                 close_data_listener(data_listen_fd);
+                std::function<void()> after;
                 int fc = 226; std::string fb = "Transfer complete.";
                 { std::lock_guard<std::mutex> lk(mu_);
+                  after = after_stor_hook_;
                   fc = stor_finish_code_; fb = stor_finish_body_; }
+                if (after) after();
                 send_ssl_str(ssl, std::to_string(fc) + " " + fb + "\r\n");
             } else if (uv == "LIST" || uv == "NLST" || uv == "MLSD") {
                 send_ssl_str(ssl, "150 Here comes the directory listing.\r\n");
@@ -565,6 +612,10 @@ private:
     int         retr_finish_code_ = 226;
     std::string retr_finish_body_ = "Transfer complete.";
     std::map<std::string, ReplyOverride> overrides_;
+    std::map<std::string, ReplyOverride> arg_overrides_;
+    std::vector<std::string> cwd_calls_;
+    std::vector<std::string> usernames_;
+    std::function<void()> after_stor_hook_;
     mutable std::mutex mu_;
     std::vector<Stor> stors_;
     std::mutex workers_mu_;
@@ -1450,6 +1501,5 @@ private:
     std::mutex workers_mu_;
     std::vector<std::thread> workers_;
 };
-
 
 }  // namespace lanmock
