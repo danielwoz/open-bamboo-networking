@@ -610,11 +610,17 @@ struct Tunnel {
     std::string                ctrl_current_reply;
 
     // ---- TUTK off-LAN / relay camera state (Scheme::Tutk) ----
+    // One session per tunnel: connected inside Bambu_Open, then switched to
+    // video by Bambu_StartStream or to the file browser by
+    // Bambu_StartStreamEx(CTRL_TYPE). CTRL replies land in ctrl_out from the
+    // session's worker thread.
     std::unique_ptr<obn::camera::TutkCameraSource> tutk_source;
     std::vector<uint8_t>       tutk_current_frame;
-    // File browser over TUTK (StartStreamEx CTRL on a tutk URL). Replies
-    // land in ctrl_out from the session's worker thread.
-    std::unique_ptr<obn::camera::tutk::TutkSession> tutk_ctrl;
+    bool                       tutk_ctrl_active = false;
+    // Set when the connect attempted during Bambu_Open failed. The CTRL file
+    // browser can still take its LAN fallback; video start reports the failure
+    // without retrying the connect inside StartStream.
+    bool                       tutk_open_failed = false;
 };
 
 void tunnel_close(Tunnel* t)
@@ -625,6 +631,8 @@ void tunnel_close(Tunnel* t)
         t->tutk_source->close();
         t->tutk_source.reset();
     }
+    t->tutk_ctrl_active = false;
+    t->tutk_open_failed = false;
     log_at(LL_DEBUG, t->logger, t->log_ctx,
            "tunnel_close: shutting down (fd=%lld ssl=%p frames=%llu)",
            static_cast<long long>(t->fd), static_cast<void*>(t->ssl),
@@ -814,14 +822,44 @@ int read_rtsp(Tunnel* t, Bambu_Sample* sample)
 // master/relay server and stream H.264 / MJPEG frames.
 // -----------------------------------------------------------------------
 
+// Connects the TUTK session and logs in, matching stock Bambu_Open. The
+// printer is not asked to stream until Bambu_StartStream (video) or
+// Bambu_StartStreamEx(CTRL_TYPE) selects a direction.
 int open_tutk(Tunnel* t)
 {
-    log_fmt(t->logger, t->log_ctx, "open_tutk: starting TUTK session url=%.160s", t->url.raw_url.c_str());
+    if (t->tutk_source && t->tutk_source->is_connected()) {
+        t->tutk_open_failed = false;
+        return Bambu_success;
+    }
+    log_fmt(t->logger, t->log_ctx, "open_tutk: connecting TUTK session url=%.160s", t->url.raw_url.c_str());
     t->tutk_source = std::make_unique<obn::camera::TutkCameraSource>(t->url.raw_url);
-    if (!t->tutk_source->open()) {
-        log_fmt(t->logger, t->log_ctx, "open_tutk: failed to open TUTK stream");
-        set_last_error("TUTK stream open failed");
+    if (!t->tutk_source->connect()) {
+        log_fmt(t->logger, t->log_ctx, "open_tutk: failed to connect TUTK session");
+        set_last_error("TUTK session connect failed");
         t->tutk_source.reset();
+        t->tutk_open_failed = true;
+        return -1;
+    }
+    t->tutk_open_failed = false;
+    log_fmt(t->logger, t->log_ctx, "open_tutk: session connected");
+    return Bambu_success;
+}
+
+// Sends IPCAM_START and waits for the first frame, matching stock
+// Bambu_StartStream, and fills StreamInfo from that frame.
+int start_tutk_video(Tunnel* t)
+{
+    if (!t->tutk_source) {
+        if (t->tutk_open_failed) {
+            set_last_error("TUTK session connect failed");
+            return -1;
+        }
+        if (open_tutk(t) != Bambu_success) return -1;
+    }
+    if (t->tutk_source->is_open()) return Bambu_success;
+    if (!t->tutk_source->start_stream()) {
+        log_fmt(t->logger, t->log_ctx, "start_tutk_video: failed to start TUTK stream");
+        set_last_error("TUTK stream start failed");
         return -1;
     }
     auto si = t->tutk_source->info();
@@ -831,9 +869,17 @@ int open_tutk(Tunnel* t)
     t->sub_type = (si.codec == obn::camera::ICameraSource::Codec::MotionJpeg) ? MJPG : AVC1;
     t->t0 = std::chrono::steady_clock::now();
     t->started = true;
-    log_fmt(t->logger, t->log_ctx, "open_tutk: stream ready (%dx%d @ %d fps, subtype=%d)",
+    log_fmt(t->logger, t->log_ctx, "start_tutk_video: stream ready (%dx%d @ %d fps, subtype=%d)",
             t->width, t->height, t->frame_rate, t->sub_type);
     return Bambu_success;
+}
+
+// LAN/RTSP fallback inside StartStream: adopt the TUTK URL already done by
+// fallback_to_tutk(), connect the session and start the video stream.
+int switch_to_tutk_video(Tunnel* t)
+{
+    if (open_tutk(t) != Bambu_success) return -1;
+    return start_tutk_video(t);
 }
 
 int read_tutk(Tunnel* t, Bambu_Sample* sample)
@@ -1998,33 +2044,33 @@ static int start_native_ctrl_handshake(Tunnel* t)
 }
 
 // File browser over TUTK, as the stock plugin does off-LAN: the printer
-// answers PrinterFileSystem JSON sent as IOCtrl 0x3001 on an AV session
-// that never starts the video stream. Blocks until the AV login is
-// accepted (the stock library connects inside Bambu_Open).
+// answers PrinterFileSystem JSON sent as IOCtrl 0x3001 on the AV session
+// connected inside Bambu_Open, without starting the video stream.
 static bool start_tutk_ctrl(Tunnel* t)
 {
-    obn::camera::tutk::TutkSessionParams p;
-    if (!obn::camera::parse_tutk_url(t->url.raw_url, p)) {
-        log_fmt(t->logger, t->log_ctx, "ctrl: malformed TUTK URL");
-        return false;
+    if (!t->tutk_source || !t->tutk_source->is_connected()) {
+        if (t->tutk_open_failed) {
+            log_fmt(t->logger, t->log_ctx,
+                    "ctrl: TUTK connect failed during Open; using LAN fallback");
+            return false;
+        }
+        log_fmt(t->logger, t->log_ctx, "ctrl: connecting file browser over TUTK");
+        if (open_tutk(t) != Bambu_success) {
+            log_fmt(t->logger, t->log_ctx, "ctrl: TUTK session connect failed");
+            return false;
+        }
     }
-    log_fmt(t->logger, t->log_ctx, "ctrl: starting file browser over TUTK");
-    auto s = std::make_unique<obn::camera::tutk::TutkSession>();
-    s->join(p, [t](const uint8_t* d, int n, int64_t, bool) {
-        CtrlReply r;
-        r.data.assign(reinterpret_cast<const char*>(d), static_cast<std::size_t>(n));
-        push_reply(t, std::move(r));
-    }, obn::camera::tutk::TutkSession::Mode::Ctrl);
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (!s->is_ready() && s->is_joined() && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if (!s->is_ready()) {
+    if (!t->tutk_source->start_ctrl([t](const uint8_t* d, int n, int64_t, bool) {
+            CtrlReply r;
+            r.data.assign(reinterpret_cast<const char*>(d), static_cast<std::size_t>(n));
+            push_reply(t, std::move(r));
+        })) {
         log_fmt(t->logger, t->log_ctx, "ctrl: TUTK file-browser session did not start");
-        s->leave();
+        t->tutk_source->close();
+        t->tutk_source.reset();
         return false;
     }
-    t->tutk_ctrl = std::move(s);
+    t->tutk_ctrl_active = true;
     t->ctrl_mode = true;
     log_fmt(t->logger, t->log_ctx, "ctrl: file browser over TUTK ready");
     return true;
@@ -2045,7 +2091,7 @@ static int send_tutk_ctrl(Tunnel* t, const std::string& body)
     }
     log_at(LL_DEBUG, t->logger, t->log_ctx, "ctrl: TUTK forward cmd=0x%04x seq=%d (%zu bytes)",
             cmdtype, sequence, body.size());
-    if (!t->tutk_ctrl->send_ctrl(body)) {
+    if (!t->tutk_ctrl_active || !t->tutk_source || !t->tutk_source->send_ctrl(body)) {
         set_last_error("CTRL over TUTK: request too long or session lost");
         return -1;
     }
@@ -2062,10 +2108,11 @@ void stop_ctrl_mode(Tunnel* t)
         t->ctrl_cv.notify_all();
     }
     if (t->ctrl_worker.joinable()) t->ctrl_worker.join();
-    if (t->tutk_ctrl) {
-        t->tutk_ctrl->leave();
-        t->tutk_ctrl.reset();
+    if (t->tutk_source) {
+        t->tutk_source->close();
+        t->tutk_source.reset();
     }
+    t->tutk_ctrl_active = false;
     t->tl_session.reset();
     if (t->ftp) {
         t->ftp->quit();
@@ -2169,11 +2216,15 @@ static int bambu_open_impl(Bambu_Tunnel tunnel)
         return rc;
     }
 
-    // TUTK: the same tunnel may be opened for video (Bambu_StartStream) or
-    // for the file browser (Bambu_StartStreamEx CTRL), and only video goes
-    // over TUTK, so defer all network I/O until we know which.
+    // TUTK: connect and log in inside Open. The direction (video or file
+    // browser) is chosen by StartStream / StartStreamEx afterwards. A failed
+    // connect leaves Open successful so StartStreamEx(CTRL) can still take
+    // its LAN fallback; video start reports the recorded failure.
     if (t->url.scheme == Scheme::Tutk) {
-        log_fmt(t->logger, t->log_ctx, "Bambu_Open: TUTK tunnel, deferring connect");
+        log_fmt(t->logger, t->log_ctx, "Bambu_Open: TUTK tunnel, connecting session");
+        if (open_tutk(t) == Bambu_success) return Bambu_success;
+        log_fmt(t->logger, t->log_ctx,
+                "Bambu_Open: TUTK connect failed; deferring outcome to StartStream(Ex)");
         return Bambu_success;
     }
 
@@ -2218,7 +2269,7 @@ static int bambu_start_stream_impl(Bambu_Tunnel tunnel, bool /*video*/)
                     "Bambu_StartStream: RTSP redirect failed, attempting TUTK cloud fallback for dev=%s",
                     t->url.device.c_str());
             if (fallback_to_tutk(t)) {
-                return open_tutk(t);
+                return switch_to_tutk_video(t);
             }
         }
         return rc;
@@ -2229,17 +2280,20 @@ static int bambu_start_stream_impl(Bambu_Tunnel tunnel, bool /*video*/)
     if (t->url.scheme == Scheme::Local && !t->ctrl_mode && t->url.lv == "off") {
         log_fmt(t->logger, t->log_ctx,
                 "Bambu_StartStream: LAN Only Liveview is off on the printer");
-        if (!t->url.device.empty() && fallback_to_tutk(t)) return open_tutk(t);
+        if (!t->url.device.empty() && fallback_to_tutk(t)) return switch_to_tutk_video(t);
         set_last_error("LAN Only Liveview is off on the printer");
         return -1;
     }
 
-    if (t->url.scheme == Scheme::Tutk)
-        return t->tutk_source ? Bambu_success : open_tutk(t);
+    if (t->url.scheme == Scheme::Tutk) {
+        if (!t->tutk_source && open_tutk(t) != Bambu_success) return -1;
+        return start_tutk_video(t);
+    }
     if (t->url.scheme == Scheme::Local && !t->ssl) {
         if (!dial_local_tls(t, "Bambu_StartStream")) {
-            if (!t->url.device.empty() && fallback_to_tutk(t)) {
-                return open_tutk(t);
+            if (!t->url.device.empty() &&
+                fallback_to_tutk(t)) {
+                return switch_to_tutk_video(t);
             }
             return -1;
         }
@@ -2264,7 +2318,7 @@ static int bambu_start_stream_impl(Bambu_Tunnel tunnel, bool /*video*/)
                         "Bambu_StartStream: MJPEG auth failed, attempting TUTK cloud fallback for dev=%s",
                         t->url.device.c_str());
                 if (fallback_to_tutk(t)) {
-                    return open_tutk(t);
+                    return switch_to_tutk_video(t);
                 }
             }
             return -1;
@@ -2348,15 +2402,16 @@ static int bambu_start_stream_ex_impl(Bambu_Tunnel tunnel, int type)
             if (ftps_bridge_enabled()) {
                 log_fmt(t->logger, t->log_ctx,
                         "ctrl: force_ftps set, file browser goes over LAN");
-            } else if (t->tutk_ctrl || start_tutk_ctrl(t)) {
+            } else if (t->tutk_ctrl_active || start_tutk_ctrl(t)) {
                 return Bambu_success;
             }
             if (!fallback_to_lan(t)) return -1;
         }
-        // Bambu_Open skips the :6000 dial for lv=rtsps/rtsp URLs, which
-        // Studio also hands to the file browser.
+        // Bambu_Open defers the :6000 dial to the first StartStream(Ex).
         if (t->url.scheme == Scheme::Local && !t->ssl &&
             !dial_local_tls(t, "Bambu_StartStreamEx")) {
+            if (!t->url.device.empty() && fallback_to_tutk(t))
+                return bambu_start_stream_ex_impl(tunnel, type);
             return -1;
         }
         return start_native_ctrl_handshake(t);
@@ -2442,7 +2497,7 @@ static int bambu_read_sample_impl(Bambu_Tunnel tunnel, Bambu_Sample* sample)
     if (t->ctrl_mode) {
         std::unique_lock<std::mutex> lk(t->ctrl_mu);
         if (t->ctrl_out.empty()) {
-            if (t->tutk_ctrl && !t->tutk_ctrl->is_joined()) {
+            if (t->tutk_ctrl_active && t->tutk_source && !t->tutk_source->is_joined()) {
                 set_last_error("TUTK file-browser session lost");
                 return -1;
             }
@@ -2573,7 +2628,8 @@ static int bambu_send_message_impl(Bambu_Tunnel tunnel, int ctrl,
         set_last_error("CTRL channel not ready");
         return -1;
     }
-    if (t->tutk_ctrl) return send_tutk_ctrl(t, std::string(data, static_cast<std::size_t>(len)));
+    if (t->tutk_ctrl_active)
+        return send_tutk_ctrl(t, std::string(data, static_cast<std::size_t>(len)));
     CtrlRequest req;
     req.body.assign(data, static_cast<std::size_t>(len));
     {
