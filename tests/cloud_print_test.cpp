@@ -1326,6 +1326,555 @@ static void test_cloud_profile_identifier()
     CHECK(obn::cloud::get_profile("", "tok").error_message == "http 404");
 }
 
+static void test_task_body_trims_and_fallbacks()
+{
+    BBL::PrintParams p = default_params();
+    p.ams_mapping      = "  [3,-1]  ";
+    p.ams_mapping_info = "  not-json  ";
+    p.nozzles_info     = "bogus";
+    const std::string body = obn::cloud_print::test_build_task_body(
+        p, "proj1", "model1", "42", false);
+    CHECK(body.find("\"amsMapping\":[3,-1]") != std::string::npos);
+    CHECK(body.find("\"amsDetailMapping\":[]") != std::string::npos);
+    CHECK(body.find("\"nozzleInfos\":[]") != std::string::npos);
+}
+
+static void test_print_job_pure_helpers()
+{
+    using namespace obn::print_job;
+    CHECK(to_print_basename("") == "print.gcode.3mf");
+    CHECK(to_print_basename("/a/b/plate_0.3mf") == "plate_1.gcode.3mf");
+    CHECK(to_print_basename("C:\\x\\plate_0.GCODE.3MF") == "plate_1.GCODE.3MF");
+    CHECK(to_print_basename("benchy.3mf") == "benchy.gcode.3mf");
+    CHECK(to_print_basename("benchy.GCODE.3MF") == "benchy.GCODE.3MF");
+    CHECK(to_print_basename("noext") == "noext.gcode.3mf");
+
+    // JSON escaping for quotes, backslashes and every control char.
+    BBL::PrintParams p = default_params();
+    p.project_name = std::string("Q\"B\\\x08\x0c\r\n\t\x01");
+    p.nozzle_mapping = "[1,2]";
+    p.ams_mapping = " 1, 2 , 3 ";
+    p.ams_mapping2 = "[{\"amsId\":1}]";
+    p.task_bed_type = "";
+#if ABI_VERSION >= 0x020801
+    p.slicer_uid = "uid";
+#endif
+    p.task_use_ams = true;
+#if ABI_VERSION >= 0x020400
+    p.extruder_cali_manual_mode = -1;
+#endif
+    p.auto_bed_leveling = 1;
+    p.auto_offset_cali = 0;
+    p.auto_flow_cali = 1;
+    p.task_ext_change_assist = true;
+    ProjectFileOpts o;
+    o.file_path = "/plate.gcode";
+    o.url = "ftp://x";
+    o.md5 = "ABC";
+    o.cfg_base = 20;
+    const std::string json = build_project_file_json(p, o);
+    CHECK(json.find("Q\\\"B\\\\") != std::string::npos);
+    CHECK(json.find("\\u0001") != std::string::npos);
+    CHECK(json.find("\"nozzle_mapping\":[1,2]") != std::string::npos);
+    CHECK(json.find("\"ams_mapping\":[1,2,3]") != std::string::npos);
+#if ABI_VERSION >= 0x020801
+    CHECK(json.find("\"slicer_uid\":\"uid\"") != std::string::npos);
+#endif
+    CHECK(json.find("extrude_cali_manual_mode") == std::string::npos);
+    CHECK(json.find("\"cfg\":\"21\"") != std::string::npos);
+
+    // Countdown ticks and immediate cancellation.
+    std::vector<std::string> ticks;
+    emit_finished_countdown(
+        [&](int stage, int code, std::string info) {
+            CHECK(stage == BBL::PrintingStageFinished);
+            CHECK(code == 0);
+            ticks.push_back(info);
+        },
+        [] { return false; });
+    CHECK(ticks.size() == 3u);
+    if (ticks.size() == 3u) {
+        CHECK(ticks[0] == "3" && ticks[1] == "2" && ticks[2] == "1");
+    }
+    ticks.clear();
+    int calls = 0;
+    emit_finished_countdown(
+        [&](int, int, std::string info) { ticks.push_back(info); },
+        [&] { return ++calls > 1; });
+    CHECK(ticks.size() == 1u && ticks[0] == "3");
+}
+
+struct UpdateLog {
+    std::vector<std::pair<int, int>> stages;
+    void fn(int stage, int code, std::string) { stages.emplace_back(stage, code); }
+};
+
+static int run_pipeline(PipelineHarness& h, BBL::PrintParams p,
+                        bool lan = false, BBL::OnUpdateStatusFn upd = nullptr,
+                        BBL::WasCancelledFn cancel = nullptr)
+{
+    auto a = h.make_agent();
+    return a->run_cloud_print_job(p, upd, cancel, lan);
+}
+
+static void test_cloud_pipeline_success()
+{
+    PipelineHarness h("success");
+    CHECK(h.http.ok());
+    if (!h.http.ok()) return;
+    const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+    h.script_project();
+    h.script_upload_and_notify(base + "/s3/main?AWSAccessKeyId=AK&Expires=2&Signature=SIG2");
+    h.http.script("POST", "/v1/user-service/my/task", 200, R"({"id":"TASK-1"})");
+
+    BBL::PrintParams p = h.params();
+    const int rc = run_pipeline(h, p);
+    CHECK(rc == 0);
+    CHECK(h.http.count("POST", "/v1/iot-service/api/user/project") == 1);
+    CHECK(h.http.count("PUT", "/s3/config") == 1);
+    CHECK(h.http.count("PUT", "/v1/iot-service/api/user/notification") == 1);
+    CHECK(h.http.count("GET", "/v1/iot-service/api/user/notification") == 1);
+    CHECK(h.http.count("GET", "/v1/iot-service/api/user/upload") == 1);
+    CHECK(h.http.count("PUT", "/s3/main") == 1);
+    CHECK(h.http.count("PATCH", "/v1/iot-service/api/user/project/P1") == 1);
+    CHECK(h.http.count("POST", "/v1/user-service/my/task") == 1);
+}
+
+static void test_cloud_pipeline_poll_running_then_success()
+{
+    PipelineHarness h("poll_running");
+    CHECK(h.http.ok());
+    if (!h.http.ok()) return;
+    const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+    h.script_project();
+    h.http.script("PUT", "/s3/config", 200, "");
+    h.http.script("PUT", "/v1/iot-service/api/user/notification", 200, "");
+    h.http.script_seq("GET", "/v1/iot-service/api/user/notification",
+                      {ScriptedHttp::Resp{200, R"({"message":"running"})"},
+                       ScriptedHttp::Resp{200, R"({"message":"success"})"}});
+    h.http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                  R"({"urls":[{"url":")" + base + "/s3/main" R"("}]})");
+    h.http.script("PUT", "/s3/main", 200, "");
+    h.http.script("PATCH", "/v1/iot-service/api/user/project/", 200, "");
+    h.http.script("POST", "/v1/user-service/my/task", 200, R"({"id":12345})");
+    BBL::PrintParams p = h.params();
+    CHECK(run_pipeline(h, p) == 0);
+    CHECK(h.http.count("GET", "/v1/iot-service/api/user/notification") == 2);
+}
+
+// Early exits before any cloud request.
+static void test_cloud_pipeline_early_errors()
+{
+    UpdateLog u;
+    {
+        PipelineHarness h("empty_file");
+        if (h.http.ok()) {
+            BBL::PrintParams p = h.params();
+            p.filename.clear();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) == BAMBU_NETWORK_ERR_FILE_NOT_EXIST);
+            CHECK(!u.stages.empty());
+            CHECK(u.stages.back().second == BAMBU_NETWORK_ERR_FILE_NOT_EXIST);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("md5_fail");
+        if (h.http.ok()) {
+            BBL::PrintParams p = h.params();
+            p.filename = (h.dir / "missing.3mf").string();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) == BAMBU_NETWORK_ERR_PRINT_WR_CHECK_MD5_FAILED);
+            CHECK(u.stages.back().second == BAMBU_NETWORK_ERR_PRINT_WR_CHECK_MD5_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("cancel");
+        if (h.http.ok()) {
+            BBL::PrintParams p = h.params();
+            BBL::WasCancelledFn cancel = [] { return true; };
+            CHECK(run_pipeline(h, p, false, nullptr, cancel) == BAMBU_NETWORK_ERR_CANCELED);
+            CHECK(h.http.count("POST", "/v1/iot-service/api/user/project") == 0);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("lan_no_ip");
+        if (h.http.ok()) {
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, true, fn) ==
+                  BAMBU_NETWORK_ERR_CONNECTION_TO_PRINTER_FAILED);
+            CHECK(u.stages.back().second ==
+                  BAMBU_NETWORK_ERR_CONNECTION_TO_PRINTER_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("block_cloud");
+        h.block_cloud = true;
+        if (h.http.ok()) {
+            // Rewrite conf with block_cloud enabled before the agent loads it.
+            std::ofstream cf(h.dir / "obn.conf");
+            cf << "log_level = debug\nlog_stderr = 0\nblock_cloud = 1\n"
+               << "cloud_global_api_host = http://127.0.0.1:" << h.http.port() << "\n";
+            cf.close();
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) == BAMBU_NETWORK_ERR_INVALID_HANDLE);
+            CHECK(u.stages.back().second == BAMBU_NETWORK_ERR_INVALID_HANDLE);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("not_logged_in");
+        h.logged_in = false;
+        if (h.http.ok()) {
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) == BAMBU_NETWORK_ERR_INVALID_HANDLE);
+            CHECK(u.stages.back().second == BAMBU_NETWORK_ERR_INVALID_HANDLE);
+        }
+    }
+}
+
+static void test_cloud_pipeline_project_errors()
+{
+    UpdateLog u;
+    auto last_code = [&](int want) {
+        CHECK(!u.stages.empty());
+        if (!u.stages.empty()) CHECK(u.stages.back().second == want);
+    };
+    // HTTP 500 from create_project.
+    {
+        PipelineHarness h("proj_500");
+        if (h.http.ok()) {
+            h.http.script("POST", "/v1/iot-service/api/user/project", 500, "server error");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_REQUEST_PROJECT_ID_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_REQUEST_PROJECT_ID_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("proj_bad_json");
+        if (h.http.ok()) {
+            h.http.script("POST", "/v1/iot-service/api/user/project", 200, "not json");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_REQUEST_PROJECT_ID_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_REQUEST_PROJECT_ID_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("proj_missing");
+        if (h.http.ok()) {
+            h.http.script("POST", "/v1/iot-service/api/user/project", 200,
+                          R"({"model_id":"M1"})");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_REQUEST_PROJECT_ID_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_REQUEST_PROJECT_ID_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("config_unreadable");
+        if (h.http.ok()) {
+            const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+            h.script_project();
+            BBL::PrintParams p = h.params();
+            p.config_filename = (h.dir / "missing-config.3mf").string();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) == BAMBU_NETWORK_ERR_FILE_NOT_EXIST);
+            last_code(BAMBU_NETWORK_ERR_FILE_NOT_EXIST);
+            CHECK(h.http.count("PUT", "/s3/config") == 0);
+        }
+    }
+}
+
+static void test_cloud_pipeline_upload_errors()
+{
+    UpdateLog u;
+    auto last_code = [&](int want) {
+        CHECK(!u.stages.empty());
+        if (!u.stages.empty()) CHECK(u.stages.back().second == want);
+    };
+    const std::string base_host = "http://127.0.0.1:";
+    {
+        // Config S3 PUT fails.
+        PipelineHarness h("cfg_put_500");
+        if (h.http.ok()) {
+            const std::string base = base_host + std::to_string(h.http.port());
+            h.script_project();
+            h.http.script("PUT", "/s3/config", 500, "denied");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_UPLOAD_3MF_CONFIG_TO_OSS_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_UPLOAD_3MF_CONFIG_TO_OSS_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("notify_500");
+        if (h.http.ok()) {
+            h.script_project();
+            h.http.script("PUT", "/s3/config", 200, "");
+            h.http.script("PUT", "/v1/iot-service/api/user/notification", 500, "no");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_PUT_NOTIFICATION_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_PUT_NOTIFICATION_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("poll_denied");
+        if (h.http.ok()) {
+            h.script_project();
+            h.http.script("PUT", "/s3/config", 200, "");
+            h.http.script("PUT", "/v1/iot-service/api/user/notification", 200, "");
+            h.http.script("GET", "/v1/iot-service/api/user/notification", 200,
+                          R"({"message":"denied"})");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_GET_NOTIFICATION_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_GET_NOTIFICATION_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("poll_http_500_then_ok");
+        if (h.http.ok()) {
+            const std::string base = base_host + std::to_string(h.http.port());
+            h.script_project();
+            h.http.script("PUT", "/s3/config", 200, "");
+            h.http.script("PUT", "/v1/iot-service/api/user/notification", 200, "");
+            h.http.script_seq("GET", "/v1/iot-service/api/user/notification",
+                              {ScriptedHttp::Resp{500, "oops"},
+                               ScriptedHttp::Resp{200, R"({"message":"success"})"}});
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                          R"({"urls":[{"url":")" + base + "/s3/main" R"("}]})");
+            h.http.script("PUT", "/s3/main", 200, "");
+            h.http.script("PATCH", "/v1/iot-service/api/user/project/", 200, "");
+            h.http.script("POST", "/v1/user-service/my/task", 200, R"({"id":"T2"})");
+            BBL::PrintParams p = h.params();
+            CHECK(run_pipeline(h, p) == 0);
+            CHECK(h.http.count("GET", "/v1/iot-service/api/user/notification") == 2);
+        }
+    }
+}
+
+static void test_cloud_pipeline_model_and_task_errors()
+{
+    UpdateLog u;
+    auto last_code = [&](int want) {
+        CHECK(!u.stages.empty());
+        if (!u.stages.empty()) CHECK(u.stages.back().second == want);
+    };
+    auto prep_until_poll = [](PipelineHarness& h) {
+        h.script_project();
+        h.http.script("PUT", "/s3/config", 200, "");
+        h.http.script("PUT", "/v1/iot-service/api/user/notification", 200, "");
+        h.http.script("GET", "/v1/iot-service/api/user/notification", 200,
+                      R"({"message":"success"})");
+    };
+    // get_upload_url failures.
+    {
+        PipelineHarness h("upload_url_500");
+        if (h.http.ok()) {
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 500, "err");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("upload_url_bad_json");
+        if (h.http.ok()) {
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200, "bad");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("upload_url_empty");
+        if (h.http.ok()) {
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200, R"({"urls":[]})");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("upload_url_missing");
+        if (h.http.ok()) {
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                          R"({"urls":[{"other":"x"}]})");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_GET_USER_UPLOAD_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("main_put_500");
+        if (h.http.ok()) {
+            const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                          R"({"urls":[{"url":")" + base + "/s3/main" R"("}]})");
+            h.http.script("PUT", "/s3/main", 500, "nope");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_UPLOAD_3MF_TO_OSS_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_UPLOAD_3MF_TO_OSS_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("patch_500");
+        if (h.http.ok()) {
+            const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                          R"({"urls":[{"url":")" + base + "/s3/main" R"("}]})");
+            h.http.script("PUT", "/s3/main", 200, "");
+            h.http.script("PATCH", "/v1/iot-service/api/user/project/", 500, "no");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_PATCH_PROJECT_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_PATCH_PROJECT_FAILED);
+        }
+    }
+    u = UpdateLog{};
+    {
+        PipelineHarness h("task_500");
+        if (h.http.ok()) {
+            const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+            prep_until_poll(h);
+            h.http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                          R"({"urls":[{"url":")" + base + "/s3/main" R"("}]})");
+            h.http.script("PUT", "/s3/main", 200, "");
+            h.http.script("PATCH", "/v1/iot-service/api/user/project/", 200, "");
+            h.http.script("POST", "/v1/user-service/my/task", 403, "forbidden");
+            BBL::PrintParams p = h.params();
+            BBL::OnUpdateStatusFn fn = [&](int s, int c, std::string m) { u.fn(s, c, m); };
+            CHECK(run_pipeline(h, p, false, fn) ==
+                  BAMBU_NETWORK_ERR_PRINT_WR_POST_TASK_FAILED);
+            last_code(BAMBU_NETWORK_ERR_PRINT_WR_POST_TASK_FAILED);
+        }
+    }
+    // Task replies that still count as success: bad JSON, missing id, numeric id
+    // covered by poll_running test; here non-JSON and empty id.
+    for (const char* reply : {"not json", "{}"}) {
+        PipelineHarness h("task_loose");
+        if (!h.http.ok()) continue;
+        const std::string base = "http://127.0.0.1:" + std::to_string(h.http.port());
+        h.script_project();
+        h.script_upload_and_notify(base + "/s3/main");
+        h.http.script("POST", "/v1/user-service/my/task", 200, reply);
+        BBL::PrintParams p = h.params();
+        CHECK(run_pipeline(h, p) == 0);
+    }
+}
+
+static void test_cloud_auth_error_paths()
+{
+    PipelineHarness h("auth_errors");
+    CHECK(h.http.ok());
+    if (!h.http.ok()) return;
+    obn::config::load_or_create(h.dir.string());
+    auto& http = h.http;
+
+    CHECK(obn::cloud::login_with_ticket("", "").error_message == "empty ticket");
+    http.script("POST", "/v1/user-service/user/ticket/T1", 200,
+                R"({"accessToken":"AT","refreshToken":"RT","expiresIn":3600,)"
+                R"("refreshExpiresIn":7200,"loginType":"ticket","tfa_key":"TK"})");
+    {
+        auto r = obn::cloud::login_with_ticket("", "T1");
+        CHECK(r.ok);
+        CHECK(r.access_token == "AT" && r.refresh_token == "RT");
+        CHECK(r.expires_in == 3600 && r.refresh_expires_in == 7200);
+        CHECK(r.login_type == "ticket" && r.tfa_key == "TK");
+    }
+    http.script("POST", "/v1/user-service/user/ticket/T2", 200, R"({"message":"bad msg"})");
+    CHECK(obn::cloud::login_with_ticket("", "T2").error_message == "bad msg");
+    http.script("POST", "/v1/user-service/user/ticket/T3", 200, R"({"error":"err msg"})");
+    CHECK(obn::cloud::login_with_ticket("", "T3").error_message == "err msg");
+    http.script("POST", "/v1/user-service/user/ticket/T4", 200, "{}");
+    CHECK(obn::cloud::login_with_ticket("", "T4").error_message == "http 200");
+    http.script("POST", "/v1/user-service/user/ticket/T5", 200, "not json");
+    CHECK(obn::cloud::login_with_ticket("", "T5").error_message.rfind("bad JSON", 0) == 0);
+
+    http.script("POST", "/v1/user-service/user/refreshtoken", 200,
+                R"({"accessToken":"RAT","refreshToken":"RRT","expiresIn":60,)"
+                R"("refreshExpiresIn":120,"loginType":"refresh","tfaKey":"TFA1"})");
+    {
+        auto r = obn::cloud::refresh_token("", "", "RT");
+        CHECK(r.ok && r.access_token == "RAT" && r.refresh_token == "RRT");
+        CHECK(r.tfa_key == "TFA1" && r.login_type == "refresh");
+    }
+    http.script("POST", "/v1/user-service/user/refreshtoken", 200,
+                R"({"accessToken":"RAT2","refreshToken":"RRT2"})");
+    CHECK(obn::cloud::refresh_token("", "ACCESS", "RT").ok);
+    http.script("POST", "/v1/user-service/user/refreshtoken", 200, "not json");
+    CHECK(obn::cloud::refresh_token("", "", "RT").error_message.rfind("bad JSON", 0) == 0);
+    http.script("POST", "/v1/user-service/user/refreshtoken", 200, R"({"message":"nope"})");
+    CHECK(obn::cloud::refresh_token("", "", "RT").error_message == "nope");
+
+    CHECK(obn::cloud::logout("", "", ""));
+    http.script("POST", "/v1/user-service/my/logout", 200, "");
+    CHECK(obn::cloud::logout("", "tok", "rt"));
+    http.script("POST", "/v1/user-service/my/logout", 500, "err");
+    CHECK(!obn::cloud::logout("", "tok", "rt"));
+    http.script("POST", "/v1/user-service/my/logout", 404, "");
+    CHECK(!obn::cloud::logout("", "tok", "rt"));
+
+    http.script("GET", "/v1/user-service/my/profile", 200, "not json");
+    CHECK(obn::cloud::get_profile("", "tok").error_message.rfind("bad JSON", 0) == 0);
+    http.script("GET", "/v1/user-service/my/profile", 404, "missing");
+    CHECK(obn::cloud::get_profile("", "tok").error_message == "http 404");
+
+    // Transport failures (connection refused on port 1) for every helper.
+    const std::string d3 = auth_conf_dir("transport", "http://127.0.0.1:1");
+    CHECK(!obn::cloud::login_with_ticket("", "T").error_message.empty());
+    CHECK(!obn::cloud::refresh_token("", "a", "r").error_message.empty());
+    CHECK(!obn::cloud::logout("", "tok", "rt"));
+    CHECK(!obn::cloud::get_profile("", "tok").error_message.empty());
+    const std::map<std::string, std::string> hdrs;
+    CHECK(!obn::cloud::fetch_app_cert_status("", "APP", hdrs).error.empty());
+    std::error_code ec;
+    std::filesystem::remove_all(d3, ec);
+}
+
 int main()
 {
     test_ams_mapping2_sentinel_from_flat();
@@ -1396,6 +1945,16 @@ int main()
     test_app_cert_status_blocked_cloud();
 
     test_cloud_profile_identifier();
+
+    test_task_body_trims_and_fallbacks();
+    test_print_job_pure_helpers();
+    test_cloud_pipeline_success();
+    test_cloud_pipeline_poll_running_then_success();
+    test_cloud_pipeline_early_errors();
+    test_cloud_pipeline_project_errors();
+    test_cloud_pipeline_upload_errors();
+    test_cloud_pipeline_model_and_task_errors();
+    test_cloud_auth_error_paths();
 
     if (fail_count) {
         std::fprintf(stderr, "%d test(s) failed\n", fail_count);
