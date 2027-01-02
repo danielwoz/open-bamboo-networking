@@ -3833,8 +3833,10 @@ int Agent::connect_cloud()
         }
         // CONNACK re-applies the whole subscription set, so this is where the
         // devices Studio handed us before the connection came up become
-        // reachable. Ask them for a snapshot; on_printer_connected stays
-        // report-driven, so we never claim a powered-off printer is online.
+        // reachable. Ask them for a snapshot in the default mode; stock_parity
+        // suppresses the kickstart. In stock_parity on_printer_connected fires
+        // when the device report SUBACK arrives; default mode keeps the
+        // first-report trigger, so neither claims a powered-off printer online.
         if (status == 0) {
             kickstart_cloud_status();
         } else {
@@ -3995,14 +3997,19 @@ int Agent::cloud_del_subscribe(const std::vector<std::string>& dev_ids)
     return sess->del_subscribe(dev_ids);
 }
 
-// Stock kickstart shape (research/06.02 + research/12.01): constant
-// sequence_id "0" — the 20000-29999 window is Studio's, not the plugin's —
-// plus version and push_target, both 1.
+// Pushall request used by the default-mode bootstrap (research/12.01):
+// constant sequence_id "0" — the 20000-29999 window is Studio's, not the
+// plugin's — plus version and push_target, both 1. Stock 02.09.02.50 sends
+// the same payload only when the slicer asks for it.
 static constexpr char kPushallRequest[] =
     R"({"pushing":{"sequence_id":"0","command":"pushall","version":1,"push_target":1}})";
 
 void Agent::kickstart_cloud_status()
 {
+    // Stock 02.09.02.50 sends no autonomous pushall on connect or subscribe;
+    // it answers only the slicer's own pushall. Suppress the bootstrap in
+    // stock_parity while keeping cloud_pushall_on_connect for the default mode.
+    if (obn::config::current().stock_parity) return;
     if (!obn::config::current().cloud_pushall_on_connect) return;
 
     std::shared_ptr<CloudSession> sess;

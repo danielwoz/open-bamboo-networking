@@ -805,6 +805,102 @@ static int test_agent_user_channel()
     return 0;
 }
 
+static const char* kPushallRequest =
+    R"({"pushing":{"sequence_id":"0","command":"pushall","version":1,"push_target":1}})";
+
+static int test_agent_default_cloud_kickstart()
+{
+    TestDir td;
+    TlsBrokerMock broker(td.cert_path, td.key_path, 0);
+    CHECK(broker.port() > 0);
+    td.load_config(broker.port(), true, /*stock_parity=*/false,
+                   /*cloud_pushall_on_connect=*/true);
+    td.seed_auth("1234567890", "synthetic-token");
+
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return broker.got_connect() && broker.got_connack(); }, 5000));
+
+    // Default mode keeps the existing client id and device-only topics. The
+    // hex suffix is unpadded, so its length varies (at most 16 digits).
+    const std::string default_prefix = "u_1234567890_";
+    CHECK(broker.client_id().rfind(default_prefix, 0) == 0);
+    const std::string default_suffix = broker.client_id().substr(default_prefix.size());
+    CHECK(!default_suffix.empty());
+    CHECK(default_suffix.size() <= 16);
+    for (char ch : default_suffix)
+        CHECK((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(!has_subscription(broker, "user/u_1234567890/request"));
+
+    CHECK(a.cloud_add_subscribe({"DEV1"}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_subscription(broker, "device/DEV1/report");
+    }, 5000));
+
+    // cloud_pushall_on_connect remains effective when stock_parity is off.
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "pushall").size() == 1;
+    }, 5000));
+    {
+        const auto ps = pubs_with_command(broker, "device/DEV1/request", "pushall");
+        CHECK(ps.size() == 1);
+        CHECK(ps[0].payload == kPushallRequest);
+        CHECK(ps[0].qos == 0);
+    }
+
+    // Default mode keeps QoS 0 security frames.
+    CHECK(a.request_app_cert_list("DEV1"));
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "app_cert_list").size() == 1;
+    }, 5000));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "app_cert_list")[0].qos == 0);
+    CHECK(a.request_app_cert_install("DEV1"));
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "app_cert_install").size() == 1;
+    }, 5000));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "app_cert_install")[0].qos == 0);
+
+    // The explicit slicer request adds a second pushall.
+    CHECK(a.cloud_send_message("DEV1", kPushallRequest, 0) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "pushall").size() == 2;
+    }, 5000));
+    CHECK(!has_subscription(broker, "user/u_1234567890/request"));
+    a.disconnect_cloud();
+    return 0;
+}
+
+static int test_agent_cloud_pushall_config_off()
+{
+    TestDir td;
+    TlsBrokerMock broker(td.cert_path, td.key_path, 0);
+    CHECK(broker.port() > 0);
+    td.load_config(broker.port(), true, /*stock_parity=*/false,
+                   /*cloud_pushall_on_connect=*/false);
+    td.seed_auth("1234567890", "synthetic-token");
+
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return broker.got_connect() && broker.got_connack(); }, 5000));
+
+    CHECK(a.cloud_add_subscribe({"DEV1"}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_subscription(broker, "device/DEV1/report");
+    }, 5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "pushall").empty());
+
+    CHECK(a.cloud_send_message("DEV1", kPushallRequest, 0) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "pushall").size() == 1;
+    }, 5000));
+    a.disconnect_cloud();
+    return 0;
+}
+
 int main()
 {
     std::signal(SIGPIPE, SIG_IGN);
@@ -820,6 +916,8 @@ int main()
         {"subscriptions_and_publish", test_connected_subscriptions_and_publish},
         {"agent_cloud_suback_connected", test_agent_cloud_suback_connected},
         {"agent_user_channel", test_agent_user_channel},
+        {"agent_default_cloud_kickstart", test_agent_default_cloud_kickstart},
+        {"agent_cloud_pushall_config_off", test_agent_cloud_pushall_config_off},
         {"agent_stock_parity_cert_provision_trigger",
          test_agent_stock_parity_cert_provision_trigger},
         {"agent_stock_parity_provision_reconnect",
