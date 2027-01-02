@@ -3,15 +3,35 @@
 // Built with -DOBN_TESTING which promotes those functions to
 // obn::cloud_print::test_ams_mapping2 / test_build_task_body.
 
+#include "obn/agent.hpp"
 #include "obn/bambu_networking.hpp"
 #include "obn/cloud_auth.hpp"
+#include "obn/config.hpp"
 #include "obn/json_lite.hpp"
+#include "obn/log.hpp"
 #include "obn/print_job.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <strings.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 namespace obn::cloud_print {
     std::string test_ams_mapping2(const BBL::PrintParams& p);
@@ -875,9 +895,331 @@ static void test_executable_info_passes_cloud_check()
 }
 
 
+class ScriptedHttp {
+public:
+    struct Resp { int status = 200; std::string body; };
+    struct Rec  { std::string method, path, body; };
+
+    ScriptedHttp()
+    {
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0) return;
+        int one = 1;
+        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        if (::bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+            ::close(fd_); fd_ = -1; return;
+        }
+        socklen_t len = sizeof a;
+        if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&a), &len) != 0 ||
+            ::listen(fd_, 16) != 0) {
+            ::close(fd_); fd_ = -1; return;
+        }
+        port_ = ntohs(a.sin_port);
+        timeval tv{0, 100000};
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        th_ = std::thread([this] { loop(); });
+    }
+
+    ~ScriptedHttp()
+    {
+        stop_.store(true);
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+        if (th_.joinable()) th_.join();
+        if (fd_ >= 0) ::close(fd_);
+    }
+
+    bool ok() const { return fd_ >= 0 && port_ > 0; }
+    int  port() const { return port_; }
+
+    void script(const std::string& method, const std::string& prefix,
+                int status, std::string body)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        Entry e{method, prefix, {}};
+        e.resps.push_back(Resp{status, std::move(body)});
+        entries_.push_back(std::move(e));
+    }
+
+    void script_seq(const std::string& method, const std::string& prefix,
+                    std::vector<Resp> resps)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        Entry e{method, prefix, {}};
+        for (auto& r : resps) e.resps.push_back(std::move(r));
+        entries_.push_back(std::move(e));
+    }
+
+    int count(const std::string& method, const std::string& prefix)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        int n = 0;
+        for (const auto& r : recs_)
+            if (r.method == method && r.path.rfind(prefix, 0) == 0) ++n;
+        return n;
+    }
+
+private:
+    struct Entry { std::string method, prefix; std::deque<Resp> resps; };
+
+    static void send_all(int fd, const std::string& s)
+    {
+        std::size_t off = 0;
+        while (off < s.size()) {
+            const ssize_t n = ::send(fd, s.data() + off, s.size() - off, 0);
+            if (n <= 0) return;
+            off += static_cast<std::size_t>(n);
+        }
+    }
+
+    void loop()
+    {
+        while (!stop_.load()) {
+            const int c = ::accept(fd_, nullptr, nullptr);
+            if (c < 0) continue;
+            handle(c);
+            ::close(c);
+        }
+    }
+
+    void handle(int c)
+    {
+        std::string buf;
+        while (buf.find("\r\n\r\n") == std::string::npos) {
+            char tmp[4096];
+            const ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            if (n <= 0) break;
+            buf.append(tmp, static_cast<std::size_t>(n));
+        }
+        auto hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) return;
+        std::string head = buf.substr(0, hdr_end);
+        std::string body = buf.substr(hdr_end + 4);
+        Rec rec;
+        auto nl = head.find("\r\n");
+        std::string reqline = head.substr(0, nl);
+        auto sp1 = reqline.find(' ');
+        auto sp2 = reqline.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) return;
+        rec.method = reqline.substr(0, sp1);
+        rec.path   = reqline.substr(sp1 + 1, sp2 - sp1 - 1);
+        std::size_t content_length = 0;
+        std::size_t pos = (nl == std::string::npos) ? head.size() : nl + 2;
+        while (pos < head.size()) {
+            auto e = head.find("\r\n", pos);
+            if (e == std::string::npos) e = head.size();
+            const std::string line = head.substr(pos, e - pos);
+            const auto colon = line.find(':');
+            if (colon != std::string::npos) {
+                std::string k = line.substr(0, colon);
+                std::string v = line.substr(colon + 1);
+                while (!v.empty() && (v.front() == ' ' || v.front() == '\t'))
+                    v.erase(v.begin());
+                if (k.size() == 14 && ::strncasecmp(k.c_str(), "content-length", 14) == 0) {
+                    try { content_length = std::stoul(v); } catch (...) {}
+                }
+            }
+            pos = e + 2;
+        }
+        while (body.size() < content_length) {
+            char tmp[4096];
+            const ssize_t n = ::recv(c, tmp, sizeof tmp, 0);
+            if (n <= 0) break;
+            body.append(tmp, static_cast<std::size_t>(n));
+        }
+        rec.body = body.substr(0, content_length);
+
+        Resp resp{200, R"({"message":"success"})"};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            recs_.push_back(rec);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->method == rec.method &&
+                    rec.path.rfind(it->prefix, 0) == 0 && !it->resps.empty()) {
+                    resp = it->resps.front();
+                    it->resps.pop_front();
+                    if (it->resps.empty()) entries_.erase(it);
+                    break;
+                }
+            }
+        }
+        const std::string out =
+            "HTTP/1.1 " + std::to_string(resp.status) + " X\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(resp.body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + resp.body;
+        send_all(c, out);
+    }
+
+    int fd_ = -1;
+    int port_ = 0;
+    std::thread th_;
+    std::atomic<bool> stop_{false};
+    mutable std::mutex mu_;
+    std::vector<Entry> entries_;
+    std::vector<Rec> recs_;
+};
+
+struct PipelineHarness {
+    std::filesystem::path dir;
+    ScriptedHttp http;
+    bool logged_in = true;
+    bool block_cloud = false;
+
+    explicit PipelineHarness(const char* tag)
+    {
+        const auto stamp = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        dir = std::filesystem::temp_directory_path() /
+              (std::string("obn-cloud-print-") + tag + "-" + std::to_string(stamp));
+        std::filesystem::create_directories(dir);
+        if (!http.ok()) return;
+        std::ofstream cf(dir / "obn.conf");
+        cf << "log_level = debug\n"
+           << "log_stderr = 0\n"
+           << "log_to_file = 0\n"
+           << "block_cloud = " << (block_cloud ? 1 : 0) << "\n"
+           << "cloud_global_api_host = http://127.0.0.1:" << http.port() << "\n"
+           << "cloud_global_web_host = http://127.0.0.1:" << http.port() << "\n"
+           << "cloud_global_mqtt_host = 127.0.0.1\n"
+           << "cloud_mqtt_port = 1\n"
+           << "stock_parity = 1\n"
+           << "lan_tls_skip_verify = 1\n";
+        cf.close();
+    }
+
+    ~PipelineHarness()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    void write_file(const char* name, const std::string& bytes) const
+    {
+        std::ofstream out(dir / name, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    std::unique_ptr<obn::Agent> make_agent()
+    {
+        auto a = std::make_unique<obn::Agent>(dir.string());
+        a->set_config_dir(dir.string());
+        obn::log::apply_config(obn::config::current());
+        if (logged_in) {
+            a->apply_login_info(
+                R"({"data":{"token":"testtoken","refresh_token":"testrt",)"
+                R"("expires_in":"31536000","refresh_expires_in":"31536000",)"
+                R"("user":{"uid":"1234567890","name":"Test User"}}})");
+        }
+        return a;
+    }
+
+    void script_project(const std::string& project_id = "P1")
+    {
+        const std::string base = "http://127.0.0.1:" + std::to_string(http.port());
+        script_project_with(base + "/s3/config?AWSAccessKeyId=AK&Expires=1&Signature=SIG", "TKT1");
+        (void)project_id;
+    }
+    void script_project_with(const std::string& upload_url, const std::string& ticket)
+    {
+        http.script("POST", "/v1/iot-service/api/user/project", 200,
+                    R"({"project_id":"P1","model_id":"M1","profile_id":"PR1",)"
+                    R"("upload_url":")" + upload_url + R"(","upload_ticket":")" + ticket + R"("})");
+    }
+    void script_upload_and_notify(const std::string& main_url)
+    {
+        http.script("PUT", "/s3/config", 200, "");
+        http.script("PUT", "/v1/iot-service/api/user/notification", 200, "");
+        http.script("GET", "/v1/iot-service/api/user/notification", 200,
+                    R"({"message":"success"})");
+        http.script("GET", "/v1/iot-service/api/user/upload", 200,
+                    R"({"urls":[{"url":")" + main_url + R"("}]})");
+        http.script("PUT", "/s3/main", 200, "");
+        http.script("PATCH", "/v1/iot-service/api/user/project/", 200, "");
+    }
+
+    BBL::PrintParams params()
+    {
+        write_file("print.gcode.3mf", std::string(200, 'P'));
+        write_file("config.gcode.3mf", std::string(40, 'C'));
+        BBL::PrintParams p{};
+        p.dev_id          = "DEV1";
+        p.project_name    = "TestProject";
+        p.task_name       = "test_print";
+        p.plate_index     = 1;
+        p.ams_mapping     = "[0,-1]";
+        p.filename        = (dir / "print.gcode.3mf").string();
+        p.config_filename = (dir / "config.gcode.3mf").string();
+        return p;
+    }
+};
+
+static std::string auth_conf_dir(const char* tag, const std::string& api_host,
+                                 const std::string& extra = "")
+{
+    const auto stamp = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::path dir = std::filesystem::temp_directory_path() /
+        (std::string("obn-cloud-auth-") + tag + "-" + std::to_string(stamp));
+    std::filesystem::create_directories(dir);
+    std::ofstream cf(dir / "obn.conf");
+    cf << "log_level = error\nlog_stderr = 0\n"
+       << "cloud_global_api_host = " << api_host << "\n"
+       << "cloud_global_web_host = " << api_host << "\n"
+       << "cloud_cn_api_host = " << api_host << "\n"
+       << "cloud_cn_web_host = " << api_host << "\n"
+       << extra;
+    cf.close();
+    obn::config::load_or_create(dir.string());
+    return dir.string();
+}
+
+static void test_cloud_auth_headers_and_client_id()
+{
+    CHECK(std::string(obn::cloud::os_type()) == "linux");
+    {
+        auto bh = obn::cloud::bbl_headers("tok", "uid1");
+        CHECK(bh["Authorization"] == "Bearer tok");
+        CHECK(bh["Content-Type"] == "application/json");
+        CHECK(bh["accept"] == "application/json");
+        CHECK(bh["X-BBL-Client-Name"] == "OpenBambooNetworking");
+        CHECK(bh["X-BBL-Client-Type"] == "slicer");
+        CHECK(bh["X-BBL-OS-Type"] == "linux");
+        CHECK(bh["X-BBL-Agent-OS-Type"] == "linux");
+        CHECK(bh["user-id"] == "uid1");
+        CHECK(bh["X-BBL-Client-ID"].rfind("slicer:uid1:", 0) == 0);
+        CHECK(!bh["X-BBL-Executable-info"].empty());
+        CHECK(!bh["X-BBL-OS-Version"].empty());
+        auto bh2 = obn::cloud::bbl_headers("tok", "");
+        CHECK(bh2.find("user-id") == bh2.end());
+        CHECK(bh2.find("X-BBL-Client-ID") == bh2.end());
+    }
+    CHECK(obn::cloud::http_client_id("").empty());
+    CHECK(obn::cloud::http_client_id("u").rfind("slicer:u:", 0) == 0);
+
+    {
+        const std::string d2 = auth_conf_dir("headers_override", "http://127.0.0.1:1",
+                                             "os_override = macos\nclient_name = BambuStudio\n");
+        auto bh = obn::cloud::bbl_headers("tok", "u2");
+        CHECK(bh["X-BBL-OS-Type"] == "macos");
+        CHECK(bh["X-BBL-Agent-OS-Type"] == "macos");
+        CHECK(bh["X-BBL-Client-Name"] == "BambuStudio");
+        std::error_code ec;
+        std::filesystem::remove_all(d2, ec);
+    }
+    {
+        PipelineHarness h("headers_scaffold");
+        CHECK(h.http.ok());
+    }
+}
+
 int main()
 {
     test_ams_mapping2_sentinel_from_flat();
+    test_cloud_auth_headers_and_client_id();
     test_ams_mapping2_index_from_flat();
     test_ams_mapping2_snake_case_converted_to_camel();
     test_ams_mapping2_camel_case_passthrough();

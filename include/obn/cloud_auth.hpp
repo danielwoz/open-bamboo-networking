@@ -79,6 +79,10 @@ std::string os_version();
 // (research/06.06-cloud-rest.md#x-bbl-executable-info).
 const char* executable_info();
 
+// X-BBL-Client-ID: slicer:<user_id>:<4 lowercase hex>. The suffix is random
+// per process, matching the stock plugin's observed behavior.
+std::string http_client_id(const std::string& user_id);
+
 // Shared X-BBL headers captured from the stock plugin. Most endpoints ignore
 // them, but POST /my/task and POST /iot-service/api/user/ttcode enforce
 // X-BBL-Client-Name (must be "BambuStudio"; see config::client_name), and

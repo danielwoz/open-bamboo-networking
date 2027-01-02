@@ -2183,10 +2183,16 @@ std::string Agent::remote_camera_url(const std::string& dev_id)
         return {};
     }
     // /user/ttcode answers 403 (code 8) unless X-BBL-Client-Name is
-    // "BambuStudio" and the PoP pair is attached. The cloud also binds the app
-    // leaf to a platform, so X-BBL-OS-Type (from bbl_headers; honest host OS or
-    // config::os_override) must match the leaf's platform (research/06.06).
-    auto hdrs = obn::cloud::bbl_headers(session.access_token, session.user_id);
+    // "BambuStudio" and the PoP pair is attached. Build from Studio's extra
+    // identity headers (language / OS version / executable info) plus the
+    // signed-in identity fields the stock plugin adds to ttcode.
+    auto hdrs = cloud_api_http_headers();
+    if (hdrs.find("Authorization") == hdrs.end())
+        hdrs["Authorization"] = "Bearer " + session.access_token;
+    if (!session.user_id.empty()) {
+        hdrs["X-BBL-Client-ID"] = obn::cloud::http_client_id(session.user_id);
+        hdrs["user-id"]         = session.user_id;
+    }
     if (!obn::signing::add_pop_headers(hdrs)) {
         OBN_WARN("camera_url(remote): no slicer cert/key; /user/ttcode needs PoP, not minting");
         return {};
@@ -3342,8 +3348,9 @@ std::map<std::string, std::string> Agent::cloud_api_http_headers() const
         for (const auto& kv : extra_http_headers_) h[kv.first] = kv.second;
     }
     if (!s.access_token.empty()) h["Authorization"] = "Bearer " + s.access_token;
-    h["Accept"]        = "application/json";
-    h["Content-Type"]  = "application/json";
+    h["accept"]        = "application/json";
+    // Content-Type is added by http_client only for methods carrying a body,
+    // matching the stock GET header set.
     return h;
 }
 

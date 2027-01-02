@@ -185,9 +185,11 @@ bool fetch_user_print_info(obn::Agent* a,
                            std::vector<std::string>* out_dev_ids)
 {
     const std::string url = obn::cloud::api_host(a->cloud_region()) + path;
-    std::map<std::string, std::string> hdrs{
-        {"Authorization", "Bearer " + s.access_token},
-    };
+    auto hdrs = a->cloud_api_http_headers();
+    if (hdrs.find("Authorization") == hdrs.end())
+        hdrs["Authorization"] = "Bearer " + s.access_token;
+    // Stock sends no Content-Type on this GET.
+    hdrs.erase("Content-Type");
     auto resp = obn::http::get_json(url, hdrs);
     if (out_resp) *out_resp = resp;
     if (resp.status_code != 200 || resp.body.empty()) return false;
