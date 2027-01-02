@@ -1,0 +1,63 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "account",
+    "flow": "host_signature_gate",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "finding": "The genuine plugin fills X-BBL-Executable-info by Authenticode-verifying the host process main module (the .exe) AND BambuStudio.dll. It refuses to publish signed print.* commands (on_message 'unsigned_studio', send rc -4) and the cloud rejects /user/ttcode (403) unless verify_result is 0, which requires BOTH modules to carry Bambu's code-signing certificate. Our build's BambuStudio.dll (and the headless runner) cannot be Bambu-signed, so signed commands and camera minting are blocked by design. No spoofing or plugin patching was attempted.",
+    "variants": [
+      {
+        "variant": "headless win_runner.exe (unsigned main module)",
+        "exe_signed": false,
+        "bambustudio_dll_signed": false,
+        "exec_info": {
+          "verify_result": "-2 / -7",
+          "cert": null
+        },
+        "signed_commands": "rejected (unsigned_studio, rc -4)"
+      },
+      {
+        "variant": "signed official bambu-studio.exe launcher + our unsigned BambuStudio.dll (runner-as-DLL)",
+        "exe_signed": true,
+        "bambustudio_dll_signed": false,
+        "exec_info": {
+          "cert_end_date": "2029-03-12",
+          "cert_start_date": "2025-12-23",
+          "dll_result": "-2",
+          "hash_value": "<signer-certificate-hash-value>",
+          "issue_name": "GlobalSign GCC R45 EV CodeSigning CA 2020",
+          "serial_number": "<signer-certificate-serial-number>",
+          "sign_date": "2026-12-07T21:15:26Z",
+          "subject_name": "Shanghai Lunkuo Technology Co., Ltd",
+          "verify_result": "-32"
+        },
+        "signed_commands": "rejected (unsigned_studio, rc -4); /ttcode 403",
+        "note": "exe cert read as Bambu's, but dll_result -2 (our DLL unsigned) -> verify_result -32"
+      },
+      {
+        "variant": "official bambu-studio.exe + official BambuStudio.dll (stock Studio)",
+        "exe_signed": true,
+        "bambustudio_dll_signed": true,
+        "exec_info": {
+          "cert_end_date": "2029-03-12",
+          "cert_start_date": "2025-12-23",
+          "hash_value": "<signer-certificate-hash-value>",
+          "issue_name": "GlobalSign GCC R45 EV CodeSigning CA 2020",
+          "serial_number": "<signer-certificate-serial-number>",
+          "sign_date": "2026-12-07T21:15:26Z",
+          "subject_name": "Shanghai Lunkuo Technology Co., Ltd",
+          "verify_result": "0"
+        },
+        "signed_commands": "n/a here (stock Studio; known-good in normal use)",
+        "note": "verify_result 0, no dll_result field"
+      }
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "a1",
+    "flow": "bind_detect",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "call": {
+      "sec_link": "secure"
+    },
+    "result": {
+      "bind_state": "",
+      "command": "",
+      "connect_type": "",
+      "dev_id": "",
+      "dev_name": "",
+      "model_id": "",
+      "ms": 12278,
+      "rc": -1,
+      "result_msg": "connect failed",
+      "version": ""
+    }
+  }
+}

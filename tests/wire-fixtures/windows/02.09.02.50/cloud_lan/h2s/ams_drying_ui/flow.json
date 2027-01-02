@@ -1,0 +1,105 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud_lan",
+    "printer_model": "h2s",
+    "flow": "ams_drying_ui",
+    "source": "BambuStudio",
+    "kind": "evidence",
+    "host": "stock signed Bambu Studio 02.09.02.65 (verify_result 0)",
+    "capture": "ui+watcher (printer replies echo the command fields; command published by stock Studio)"
+  },
+  "evidence": {
+    "ui": "Device > AMS humidity > AMS Dryness Control: Start, confirm Start, then Stop once 'Drying-Heating' showed",
+    "runs": [
+      {
+        "ams_id": 0,
+        "start": {
+          "ack_ms_after_click": 1792,
+          "reply": {
+            "ams_id": 0,
+            "close_power_conflict": false,
+            "command": "ams_filament_drying",
+            "cooling_temp": 50,
+            "duration": 12,
+            "err_code": 0,
+            "filament": "PLA",
+            "humidity": 0,
+            "is_from_mqtt": true,
+            "mode": 1,
+            "result": "success",
+            "rotate_tray": false,
+            "sequence_id": "20019",
+            "temp": 45,
+            "zone_id": 0
+          }
+        },
+        "stop": {
+          "ack_ms_after_click": 1623,
+          "reply": {
+            "ams_id": 0,
+            "close_power_conflict": false,
+            "command": "ams_filament_drying",
+            "cooling_temp": 0,
+            "duration": 0,
+            "err_code": 0,
+            "filament": "",
+            "humidity": 0,
+            "is_from_mqtt": true,
+            "mode": 0,
+            "result": "success",
+            "rotate_tray": false,
+            "sequence_id": "20020",
+            "temp": 0
+          }
+        },
+        "dry_status_transitions": [
+          {
+            "dt_ms_from_start_click": -2124,
+            "dry_status": "Off",
+            "dry_time": 0,
+            "dry_setting": {
+              "dry_duration": -1,
+              "dry_filament": "",
+              "dry_temperature": -1
+            }
+          },
+          {
+            "dt_ms_from_start_click": 2467,
+            "dry_status": "Checking",
+            "dry_time": 720,
+            "dry_setting": {
+              "dry_duration": 12,
+              "dry_filament": "PLA",
+              "dry_temperature": 45
+            }
+          },
+          {
+            "dt_ms_from_start_click": 8933,
+            "dry_status": "Drying",
+            "dry_time": 719,
+            "dry_setting": {
+              "dry_duration": 12,
+              "dry_filament": "PLA",
+              "dry_temperature": 45
+            }
+          },
+          {
+            "dt_ms_from_start_click": 46768,
+            "dry_status": "Off",
+            "dry_time": 0,
+            "dry_setting": {
+              "dry_duration": 12,
+              "dry_filament": "PLA",
+              "dry_temperature": 45
+            }
+          }
+        ],
+        "ended_off": true
+      }
+    ]
+  }
+}

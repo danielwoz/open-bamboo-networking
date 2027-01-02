@@ -1,0 +1,135 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "account",
+    "flow": "filament_probe_read_only",
+    "source": "BambuStudio",
+    "logged_in": true,
+    "responses": [
+      {
+        "method": "GET",
+        "path": "/v1/design-user-service/my/filament/v2",
+        "status": 200,
+        "resp_len": 5268
+      },
+      {
+        "method": "GET",
+        "path": "/v1/design-user-service/filament/config",
+        "status": 200,
+        "resp_len": 11945
+      },
+      {
+        "method": "GET",
+        "path": "/v1/design-user-service/my/filament/v2/soft-match/pending",
+        "status": 200,
+        "resp_len": 27
+      }
+    ]
+  },
+  "identity_block": {
+    "order": [
+      "Host",
+      "User-Agent",
+      "Authorization",
+      "X-BBL-Agent-OS-Type",
+      "X-BBL-Agent-Version",
+      "X-BBL-Client-Name",
+      "X-BBL-Client-Type",
+      "X-BBL-Client-Version",
+      "X-BBL-Device-ID",
+      "X-BBL-Executable-info",
+      "X-BBL-Language",
+      "X-BBL-OS-Type",
+      "X-BBL-OS-Version",
+      "accept"
+    ],
+    "values": {
+      "Host": "api.bambulab.com",
+      "User-Agent": "bambu_network_agent/02.09.02.50",
+      "Authorization": "<dynamic:Bearer access_token>",
+      "X-BBL-Agent-OS-Type": "windows",
+      "X-BBL-Agent-Version": "02.09.02.50",
+      "X-BBL-Client-Name": "BambuStudio",
+      "X-BBL-Client-Type": "slicer",
+      "X-BBL-Client-Version": "02.09.02.65",
+      "X-BBL-Device-ID": "<dynamic:install-uuid>",
+      "X-BBL-Executable-info": "{\"cert_end_date\":\"null\",\"cert_start_date\":\"null\",\"hash_value\":\"null\",\"issue_name\":\"null\",\"serial_number\":\"null\",\"sign_date\":\"null\",\"subject_name\":\"null\",\"timezone\":\"<dynamic:timezone>\",\"verify_result\":\"-2\"}",
+      "X-BBL-Language": "en-US",
+      "X-BBL-OS-Type": "windows",
+      "X-BBL-OS-Version": "10.0.26300",
+      "accept": "application/json"
+    }
+  },
+  "vars": {},
+  "steps": [
+    {
+      "seq": 1,
+      "id": "v1_design_user_service_my_filament_v2_1",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/design-user-service/my/filament/v2",
+        "query": {
+          "offset": "0",
+          "limit": "20"
+        },
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "seq": 2,
+      "id": "v1_design_user_service_filament_config_2",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/design-user-service/filament/config",
+        "query": null,
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "seq": 3,
+      "id": "v1_design_user_service_my_filament_v2_so_3",
+      "protocol": "http",
+      "request": {
+        "method": "GET",
+        "host": "api.bambulab.com",
+        "path": "/v1/design-user-service/my/filament/v2/soft-match/pending",
+        "query": {
+          "devId": "093000000000000"
+        },
+        "headers": {
+          "block": true,
+          "client_id": false,
+          "content_type": false,
+          "authorization": true
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

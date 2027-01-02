@@ -1,0 +1,170 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "account",
+    "flow": "stock_ui_http_session",
+    "source": "BambuStudio",
+    "kind": "evidence",
+    "host": "stock signed Bambu Studio 02.09.02.65 (verify_result 0)",
+    "capture": "wire (api.bambulab.com capture proxy)"
+  },
+  "evidence": {
+    "endpoints": {
+      "GET /v1/iot-service/api/user/print": {
+        "count": 6,
+        "status": [
+          200
+        ],
+        "req_len": [
+          0
+        ],
+        "resp_len": [
+          493
+        ],
+        "header_order": [
+          "Host",
+          "User-Agent",
+          "Authorization",
+          "X-BBL-Agent-OS-Type",
+          "X-BBL-Agent-Version",
+          "X-BBL-Client-ID",
+          "X-BBL-Client-Name",
+          "X-BBL-Client-Type",
+          "X-BBL-Client-Version",
+          "X-BBL-Device-ID",
+          "X-BBL-Executable-info",
+          "X-BBL-Language",
+          "X-BBL-OS-Type",
+          "X-BBL-OS-Version",
+          "accept"
+        ]
+      },
+      "POST /v1/iot-service/api/user/ttcode": {
+        "count": 2,
+        "status": [
+          200
+        ],
+        "req_len": [
+          85
+        ],
+        "resp_len": [
+          247
+        ],
+        "header_order": [
+          "Host",
+          "User-Agent",
+          "Authorization",
+          "X-BBL-Agent-OS-Type",
+          "X-BBL-Agent-Version",
+          "X-BBL-Client-ID",
+          "X-BBL-Client-Name",
+          "X-BBL-Client-Type",
+          "X-BBL-Client-Version",
+          "X-BBL-Device-ID",
+          "X-BBL-Executable-info",
+          "X-BBL-Language",
+          "X-BBL-OS-Type",
+          "X-BBL-OS-Version",
+          "accept",
+          "user-id",
+          "x-bbl-app-certification-id",
+          "x-bbl-device-security-sign",
+          "Content-Type",
+          "Content-Length"
+        ]
+      },
+      "GET /v1/iot-service/api/user/applications/{{app_cert_id}}/status": {
+        "count": 6,
+        "status": [
+          200
+        ],
+        "req_len": [
+          0
+        ],
+        "resp_len": [
+          4550
+        ],
+        "header_order": [
+          "Host",
+          "User-Agent",
+          "X-BBL-Agent-OS-Type",
+          "X-BBL-Agent-Version",
+          "X-BBL-Client-Name",
+          "X-BBL-Client-Type",
+          "X-BBL-Client-Version",
+          "X-BBL-Device-ID",
+          "X-BBL-Executable-info",
+          "X-BBL-Language",
+          "X-BBL-OS-Type",
+          "X-BBL-OS-Version",
+          "accept"
+        ]
+      },
+      "GET /v1/iot-service/api/packages/additional_info": {
+        "count": 6,
+        "status": [
+          200
+        ],
+        "req_len": [
+          0
+        ],
+        "resp_len": [
+          28
+        ],
+        "header_order": [
+          "Host",
+          "User-Agent",
+          "X-BBL-Client-Name",
+          "X-BBL-Client-Type",
+          "X-BBL-Client-Version",
+          "X-BBL-Device-ID",
+          "X-BBL-Language",
+          "X-BBL-OS-Type",
+          "X-BBL-OS-Version",
+          "accept"
+        ]
+      },
+      "POST /v1/iot-service/api/user/project": {
+        "count": 3,
+        "status": [
+          200
+        ],
+        "req_len": [
+          31,
+          32
+        ],
+        "resp_len": [
+          613,
+          616
+        ],
+        "header_order": [
+          "Host",
+          "User-Agent",
+          "Authorization",
+          "X-BBL-Agent-OS-Type",
+          "X-BBL-Agent-Version",
+          "X-BBL-Client-ID",
+          "X-BBL-Client-Name",
+          "X-BBL-Client-Type",
+          "X-BBL-Client-Version",
+          "X-BBL-Device-ID",
+          "X-BBL-Executable-info",
+          "X-BBL-Language",
+          "X-BBL-OS-Type",
+          "X-BBL-OS-Version",
+          "accept",
+          "Content-Type",
+          "Content-Length"
+        ]
+      }
+    },
+    "executable_info_verify_result_counts": {
+      "0": 11,
+      "-7": 6
+    }
+  }
+}

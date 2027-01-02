@@ -1,0 +1,130 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "h2d",
+    "flow": "ft_job",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "url_shape": "bambu:///local/{{dev_ip}}?port=6000&user=bblp&passwd={{access_code}}&device={{device_id}}&cli_id={{uuid}}&cli_ver=02.09.02.65&net_ver=02.09.02.50",
+    "events": [
+      {
+        "_kind": "ft_tunnel_create",
+        "rc": 0
+      },
+      {
+        "_kind": "ft_tunnel_status",
+        "err": 0,
+        "msg": "",
+        "new": 2,
+        "old": 2
+      },
+      {
+        "_kind": "ft_tunnel_sync_connect",
+        "ms": 1331,
+        "rc": 0
+      },
+      {
+        "_kind": "ft_tunnel_status",
+        "err": 0,
+        "msg": "",
+        "new": 3,
+        "old": 3
+      },
+      {
+        "_kind": "ft_job_create",
+        "index": 0,
+        "params": {
+          "cmd_type": 7
+        },
+        "rc": 0
+      },
+      {
+        "_kind": "ft_tunnel_start_job",
+        "index": 0,
+        "rc": 0
+      },
+      {
+        "_kind": "ft_job_result",
+        "bin_size": 0,
+        "ec": 0,
+        "json": "[\"emmc\",\"udisk\"]",
+        "resp_ec": 0
+      },
+      {
+        "_kind": "ft_job_done",
+        "finished": true,
+        "index": 0,
+        "ms": 97
+      },
+      {
+        "_kind": "ft_job_create",
+        "index": 1,
+        "params": {
+          "cmd_type": 4,
+          "path": "mem:/26",
+          "is_mem_file": true,
+          "target_path": ""
+        },
+        "rc": 0
+      },
+      {
+        "_kind": "ft_tunnel_start_job",
+        "index": 1,
+        "rc": 0
+      },
+      {
+        "_kind": "ft_job_result",
+        "bin_size": 31417,
+        "ec": 0,
+        "json": "null",
+        "resp_ec": 0
+      },
+      {
+        "_kind": "ft_job_done",
+        "finished": true,
+        "index": 1,
+        "ms": 353
+      },
+      {
+        "_kind": "ft_job_create",
+        "index": 2,
+        "params": {
+          "cmd_type": 5,
+          "dest_name": "win_capture_20261228_h2d.gcode.3mf",
+          "dest_storage": "emmc",
+          "file_path": "<local>/two_objects.gcode.3mf"
+        },
+        "rc": 0
+      },
+      {
+        "_kind": "ft_tunnel_start_job",
+        "index": 2,
+        "rc": 0
+      },
+      {
+        "_kind": "ft_job_msg",
+        "json": "{\"progress\":100.0}",
+        "kind": 0
+      },
+      {
+        "_kind": "ft_job_result",
+        "bin_size": 0,
+        "ec": 0,
+        "json": "null",
+        "resp_ec": 0
+      },
+      {
+        "_kind": "ft_job_done",
+        "finished": true,
+        "index": 2,
+        "ms": 158
+      }
+    ]
+  }
+}

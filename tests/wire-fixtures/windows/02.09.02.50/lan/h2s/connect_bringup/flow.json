@@ -1,0 +1,89 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "h2s",
+    "flow": "connect_bringup",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "sequence": [
+      {
+        "fn": "start_discovery",
+        "dt_ms": 0,
+        "args": {
+          "sending": false,
+          "start": true
+        }
+      },
+      {
+        "fn": "connect_printer",
+        "dt_ms": 2373,
+        "args": {
+          "password": "<redacted>",
+          "use_ssl": true,
+          "username": "bblp"
+        }
+      },
+      {
+        "fn": "connect_printer_ret",
+        "dt_ms": 2377,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "on_local_connect",
+        "dt_ms": 4573,
+        "args": {
+          "msg": "0:ssl:"
+        }
+      },
+      {
+        "fn": "send_message_to_printer",
+        "dt_ms": 4575,
+        "args": {
+          "flag": 0,
+          "json": "{\"pushing\":{\"sequence_id\":\"0\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}",
+          "qos": 1
+        }
+      },
+      {
+        "fn": "send_message_to_printer",
+        "dt_ms": 4575,
+        "args": {
+          "flag": 0,
+          "json": "{\"info\":{\"sequence_id\":\"1\",\"command\":\"get_version\"}}",
+          "qos": 1
+        }
+      },
+      {
+        "fn": "send_message_to_printer",
+        "dt_ms": 4576,
+        "args": {
+          "flag": 0,
+          "json": "{\"system\":{\"sequence_id\":\"2\",\"command\":\"get_access_code\"}}",
+          "qos": 1
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 4577,
+        "args": {
+          "lan_only": true
+        }
+      },
+      {
+        "fn": "on_message",
+        "dt_ms": 4917,
+        "args": {
+          "msg": "device_cert_installed"
+        }
+      }
+    ]
+  }
+}

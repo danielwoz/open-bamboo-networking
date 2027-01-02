@@ -1,0 +1,60 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "h2s",
+    "flow": "cloud_mqtt_session_stock_ui",
+    "source": "BambuStudio",
+    "kind": "evidence",
+    "host": "stock signed Bambu Studio 02.09.02.65 (verify_result 0)",
+    "capture": "watcher"
+  },
+  "evidence": {
+    "note": "Studio drives cloud-bound printers over the pinned cloud MQTT session; the printer publishes the replies on its LAN broker too, where the watcher reads them. No wire-level CONNECT/SUBSCRIBE (pinned); pin patch not attempted.",
+    "reply_counts_by_command_and_result": {
+      "info.get_version": {
+        "None": 3
+      },
+      "system.get_access_code": {
+        "success": 3
+      },
+      "security.app_cert_list": {
+        "SUCCESS": 2
+      },
+      "security.app_cert_install": {
+        "SUCCESS": 1
+      },
+      "print.extrusion_cali_get": {
+        "fail": 3,
+        "success": 1
+      },
+      "liveview.prepare": {
+        "succeed": 1
+      },
+      "print.ams_filament_drying": {
+        "success": 2
+      },
+      "print.project_file": {
+        "SUCCESS": 1
+      },
+      "print.gcode_line": {
+        "SUCCESS": 31
+      },
+      "system.ledctrl": {
+        "success": 6,
+        "fail": 1
+      },
+      "print.stop": {
+        "SUCCESS": 1
+      }
+    },
+    "studio_sequence_ids_seen": [
+      "20002",
+      "2023",
+      19
+    ]
+  }
+}

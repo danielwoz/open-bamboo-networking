@@ -1,0 +1,66 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "lan",
+    "printer_model": "h2d",
+    "flow": "storage_list_info",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "channel": "BambuSource CTRL (0x3001) over bambu:///local :6000, Studio PrinterFileSystem LIST_INFO",
+    "replies": [
+      {
+        "sequence": 0,
+        "result": 0,
+        "files": 0,
+        "dirs": [],
+        "file_md5_reported": false,
+        "request": "video udisk"
+      },
+      {
+        "sequence": 1,
+        "result": 0,
+        "files": 0,
+        "dirs": [],
+        "file_md5_reported": false,
+        "request": "model (no storage)"
+      },
+      {
+        "sequence": 2,
+        "result": 17,
+        "files": null,
+        "dirs": null,
+        "file_md5_reported": false,
+        "request": "model emmc"
+      },
+      {
+        "sequence": 4,
+        "result": 0,
+        "files": 0,
+        "dirs": [],
+        "file_md5_reported": false,
+        "request": "timelapse (no storage)"
+      },
+      {
+        "sequence": 3,
+        "result": 0,
+        "files": 0,
+        "dirs": [],
+        "file_md5_reported": false,
+        "request": "model external"
+      },
+      {
+        "sequence": 5,
+        "result": 0,
+        "files": 0,
+        "dirs": [],
+        "file_md5_reported": false,
+        "request": "video (no storage)"
+      }
+    ]
+  }
+}

@@ -1,0 +1,183 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "a1",
+    "flow": "print_warmup_cancel_ui",
+    "source": "BambuStudio",
+    "kind": "evidence",
+    "host": "stock signed Bambu Studio 02.09.02.65 (verify_result 0)",
+    "capture": "ui+watcher"
+  },
+  "evidence": {
+    "file": "porsche boot bracket sliced for the loaded filament (win_porsche_a1)",
+    "project_file": {
+      "ack_ms_after_send": 15629,
+      "reply": {
+        "sequence_id": "0",
+        "command": "project_file",
+        "param": "Metadata/plate_1.gcode",
+        "plate_idx": "1",
+        "subtask_name": "win_porsche_a1.gcode",
+        "timelapse": false,
+        "bed_leveling": true,
+        "flow_cali": true,
+        "vibration_cali": false,
+        "layer_inspect": true,
+        "ams_mapping": [
+          0,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1,
+          -1
+        ],
+        "skip_objects": null,
+        "job_type": 1,
+        "use_ams": true,
+        "bed_temp": 35,
+        "auto_bed_leveling": 1,
+        "extrude_cali_flag": 1,
+        "nozzle_offset_cali": 2,
+        "ams_mapping2": [
+          {
+            "ams_id": 0,
+            "slot_id": 0
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          },
+          {
+            "ams_id": 255,
+            "slot_id": 255
+          }
+        ],
+        "cfg": "0",
+        "extrude_cali_manual_mode": 0,
+        "reason": "success",
+        "result": "success",
+        "url_shape": "https://<host>/<path>.3mf?<signed-query>",
+        "md5_present": true
+      }
+    },
+    "stop": {
+      "ack_ms_after_confirm": 1923,
+      "reply": {
+        "command": "stop",
+        "param": "",
+        "sequence_id": "20072",
+        "reason": "success",
+        "result": "success"
+      }
+    },
+    "timeline": [
+      {
+        "dt_ms_from_send": 19443,
+        "gcode_state": "PREPARE",
+        "stg_cur": 255,
+        "layer_num": 0,
+        "nozzle": [
+          23,
+          0
+        ],
+        "bed": [
+          24,
+          35
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 78741,
+        "gcode_state": "RUNNING",
+        "stg_cur": 2,
+        "layer_num": 0,
+        "nozzle": [
+          23,
+          140
+        ],
+        "bed": [
+          35,
+          65
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 86799,
+        "gcode_state": "RUNNING",
+        "stg_cur": 13,
+        "layer_num": 0,
+        "nozzle": [
+          52,
+          140
+        ],
+        "bed": [
+          38,
+          65
+        ],
+        "print_error": 0
+      },
+      {
+        "dt_ms_from_send": 98147,
+        "gcode_state": "FAILED",
+        "stg_cur": 13,
+        "layer_num": 0,
+        "nozzle": [
+          119,
+          140
+        ],
+        "bed": [
+          51,
+          65
+        ],
+        "print_error": 50348044
+      },
+      {
+        "dt_ms_from_send": 101828,
+        "gcode_state": "FAILED",
+        "stg_cur": 13,
+        "layer_num": 0,
+        "nozzle": [
+          134,
+          0
+        ],
+        "bed": [
+          56,
+          0
+        ],
+        "print_error": 0
+      }
+    ],
+    "max_layer": 0
+  }
+}

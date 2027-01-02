@@ -1,0 +1,25 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "a1",
+    "flow": "camera_ttcode_stock_ui",
+    "source": "BambuStudio",
+    "kind": "evidence",
+    "host": "stock signed Bambu Studio 02.09.02.65 (verify_result 0)",
+    "capture": "wire+ui"
+  },
+  "evidence": {
+    "ttcode": {
+      "status": 200,
+      "req_len": 77,
+      "resp_len": 247,
+      "note": "record lost when the capture proxy was restarted; values read from the live capture"
+    },
+    "ui_result": "liveview reached 'Live' (TUTK) within the 25 s window",
+    "stream_metadata": "not observable: stock Studio writes encrypted logs and exposes no StreamInfo"
+  }
+}

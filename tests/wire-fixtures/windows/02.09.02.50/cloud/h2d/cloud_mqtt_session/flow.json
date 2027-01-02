@@ -1,0 +1,311 @@
+{
+  "schema": "obn-wire-flow/v1",
+  "meta": {
+    "os": "windows",
+    "network_plugin_version": "02.09.02.50",
+    "slicer_client_version": "02.09.02.65",
+    "channel": "cloud",
+    "printer_model": "h2d",
+    "flow": "cloud_mqtt_session",
+    "source": "BambuStudio",
+    "kind": "evidence"
+  },
+  "evidence": {
+    "capture": "ABI boundary only; cloud MQTT TLS is certificate-pinned and was not intercepted",
+    "sequence": [
+      {
+        "fn": "connect_server",
+        "dt_ms": 0,
+        "args": {}
+      },
+      {
+        "fn": "connect_server_ret",
+        "dt_ms": 5,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "on_server_connected",
+        "dt_ms": 1802,
+        "args": {
+          "rc_reason": "0:0"
+        }
+      },
+      {
+        "fn": "add_subscribe",
+        "dt_ms": 1803,
+        "args": {}
+      },
+      {
+        "fn": "add_subscribe_ret",
+        "dt_ms": 1806,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "send_message",
+        "dt_ms": 2807,
+        "args": {
+          "flag": 0,
+          "json": "{\"pushing\":{\"sequence_id\":\"20000\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}",
+          "qos": 0
+        }
+      },
+      {
+        "fn": "send_message_ret",
+        "dt_ms": 2807,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "send_message",
+        "dt_ms": 2808,
+        "args": {
+          "flag": 0,
+          "json": "{\"info\":{\"sequence_id\":\"20001\",\"command\":\"get_version\"}}",
+          "qos": 0
+        }
+      },
+      {
+        "fn": "send_message_ret",
+        "dt_ms": 2808,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "send_message",
+        "dt_ms": 2809,
+        "args": {
+          "flag": 0,
+          "json": "{\"system\":{\"sequence_id\":\"20002\",\"command\":\"get_access_code\"}}",
+          "qos": 0
+        }
+      },
+      {
+        "fn": "send_message_ret",
+        "dt_ms": 2809,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 2810,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "on_message",
+        "dt_ms": 3543,
+        "first": "info.get_version"
+      },
+      {
+        "fn": "on_message",
+        "dt_ms": 3748,
+        "first": "system.get_access_code"
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 3813,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "on_message",
+        "dt_ms": 4644,
+        "first": "print.push_status"
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 4815,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "get_camera_url",
+        "dt_ms": 5811,
+        "args": {
+          "dev_key_parts": 3
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 5817,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "on_message",
+        "dt_ms": 5899,
+        "text": "device_cert_installed"
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 6827,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "get_camera_url_ret",
+        "dt_ms": 7057,
+        "args": {
+          "rc": 0
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 7838,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 8840,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 9845,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 10846,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 11847,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 12861,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 13863,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 14865,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 15875,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 16886,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 17896,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 18897,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 19904,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 20915,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 22124,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 23127,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 24136,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 25138,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 26143,
+        "args": {
+          "lan_only": false
+        }
+      },
+      {
+        "fn": "install_device_cert",
+        "dt_ms": 27145,
+        "args": {
+          "lan_only": false
+        }
+      }
+    ],
+    "report_counts": {
+      "info.get_version": 1,
+      "system.get_access_code": 1,
+      "print.push_status": 3
+    }
+  }
+}

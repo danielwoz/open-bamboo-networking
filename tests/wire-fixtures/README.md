@@ -88,6 +88,21 @@ asserts the returned `reply.file_lists` (name+size) and that `keep_for_type(mode
   trace). The `device_command` flow already drives a `MqttBrokerMock`; extend with report/status
   subscribe traces. **SSDP is done** (`ssdp_discovery`, live `Discovery` listener over loopback).
 
+## Windows fixtures
+
+`windows/02.09.02.50/` holds the stock Windows plugin's records (BambuStudio `02.09.02.65`).
+CMake registers only the fixtures of the build OS (`linux/` on POSIX, `windows/` on Windows),
+since the identity headers differ per OS. On Windows every fixture is a ctest case; a fixture
+that is not replayed exits 77 (ctest "Skipped") and prints why:
+
+- `meta.kind: "evidence"`: UI, watcher or ABI summaries of a stock run (drying, print warm-up
+  and cancel, camera/TUTK, bind detect, connect bring-up, ft_* jobs, storage, FTPS round trip).
+- `meta.published: false`: the stock plugin refused to publish the command for the unsigned
+  host, so nothing reached the wire.
+- the cloud REST records (account, MakerWorld, filament, region, minors, bind query, app-cert
+  status, camera `ttcode` mint): the stock Windows identity reference; the harness has no driver
+  for these flows yet.
+
 ## Harness (built)
 `../wire_compliance_test.cpp` — embeds a mock of api.bambulab.com, points the OSS at it,
 drives each flow's OSS entry point, and asserts the emitted requests against `steps[]` per
