@@ -411,6 +411,7 @@ add_library(bambu_networking SHARED
     src/cert_store.cpp
     src/config.cpp
     src/cloud_auth.cpp
+    src/app_cert.cpp
     src/bind_cloud.cpp
     src/lan_bind_tcp.cpp
     src/cloud_filament.cpp
@@ -926,6 +927,7 @@ if(OBN_BUILD_TESTS)
         src/cert_store.cpp
         src/config.cpp
         src/cloud_auth.cpp
+        src/app_cert.cpp
         src/cloud_presets.cpp
         src/cloud_print.cpp
         src/cloud_session.cpp
@@ -1188,6 +1190,31 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         Threads::Threads
     )
     add_test(NAME cloud_print COMMAND cloud_print_test)
+
+    # get_app_cert decode path: base64url vectors, cert-id from a synthetic
+    # certificate serial, and reply parsing. Hermetic (no network); the live
+    # fetch runs only when BBL_TEST_TOKEN/APPID are set in the environment.
+    add_executable(get_app_cert_test tests/get_app_cert_test.cpp
+        src/app_cert.cpp
+        src/cloud_auth.cpp
+        src/config.cpp
+        src/http_client.cpp
+        src/stock_identity.cpp
+        src/json_lite.cpp
+        src/lan_tls.cpp
+        src/log.cpp
+        src/os_compat.cpp)
+    target_include_directories(get_app_cert_test PRIVATE include ${OBN_GENERATED_DIR})
+    target_compile_definitions(get_app_cert_test PRIVATE
+        OBN_TESTING
+        OBN_VERSION_STRING="${OBN_VERSION}"
+        ABI_VERSION=${OBN_ABI_VERSION_HEX})
+    target_link_libraries(get_app_cert_test PRIVATE obn_curl_iface OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(get_app_cert_test PRIVATE
+            ws2_32 crypt32 secur32 bcrypt iphlpapi wintrust)
+    endif()
+    add_test(NAME get_app_cert COMMAND get_app_cert_test)
 
     # Stock-parity LAN app-cert provisioning loopback test (MQTT broker mock).
     add_executable(lan_provisioning_test tests/lan_provisioning_test.cpp

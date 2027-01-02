@@ -78,6 +78,21 @@ std::string device_security_sign();
 // missing, so callers never send blank values.
 bool add_pop_headers(std::map<std::string, std::string>& headers);
 
+// Application-key proof of possession for create_task. The cloud verifies the
+// create_task x-bbl-device-security-sign against the application certificate
+// (the slicer key yields HTTP 403 there), so these sign with a separately
+// configured application key rather than the slicer key:
+//   app_cert_id()              the x-bbl-app-certification-id value, from
+//                              BBL_APP_CERT_ID or app_cert_id.txt alongside the
+//                              slicer key. Empty when not configured.
+//   device_security_sign_app() a raw RSA PKCS#1 v1.5 signature over the current
+//                              timestamp, signed with the application key
+//                              (BBL_APP_KEY_PEM or app_key.pem alongside the
+//                              slicer key). Empty when no application key is
+//                              configured, so the caller omits the header.
+const std::string& app_cert_id();
+std::string        device_security_sign_app();
+
 // Standard base64 encoding (RFC 4648, with padding).
 std::string base64_encode(const unsigned char* data, std::size_t len);
 

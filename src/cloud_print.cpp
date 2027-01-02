@@ -36,6 +36,7 @@
 
 #include "obn/bambu_networking.hpp"
 #include "obn/signing.hpp"
+#include "obn/app_cert.hpp"
 #include "obn/cloud_auth.hpp"
 #include "obn/config.hpp"
 #include "obn/http_client.hpp"
@@ -697,8 +698,39 @@ int create_task(const std::string& api, const std::string& token,
               obn::config::current().client_name.c_str(), user_id.c_str());
     // Outside the log macro: OBN_DEBUG does not evaluate its arguments below
     // the debug level, and /my/task answers 403 without the PoP pair.
-    const bool pop = obn::signing::add_pop_headers(hdrs);
-    OBN_DEBUG("cloud_print: create_task PoP hdrs %s", pop ? "attached" : "unavailable");
+    //
+    // The cloud verifies the create_task signature against the application
+    // certificate, not the slicer key. When an application key is configured
+    // (signing::device_security_sign_app), sign with it and present the
+    // application cert id; otherwise fall back to the slicer-key proof of
+    // possession. The application cert id is refreshed via get_app_cert first
+    // when an application identity is configured (off by default).
+    std::string app_sign = obn::signing::device_security_sign_app();
+    if (!app_sign.empty()) {
+        std::string app_id = obn::signing::app_cert_id();
+        const char* env_ident = std::getenv("BBL_APP_IDENTITY");
+        const std::string identity = (env_ident && env_ident[0])
+                                         ? std::string(env_ident)
+                                         : obn::config::current().app_identity;
+        if (!identity.empty()) {
+            auto ac = obn::appcert::fetch(api, token, user_id, identity);
+            if (ac.ok) {
+                app_id = ac.cert_id;
+                OBN_INFO("cloud_print: create_task app cert refreshed via get_app_cert (cert_id=%s)",
+                         ac.cert_id.c_str());
+            } else {
+                OBN_WARN("cloud_print: create_task get_app_cert failed (%s); using configured app cert id",
+                         ac.error.c_str());
+            }
+        }
+        if (!app_id.empty()) hdrs["x-bbl-app-certification-id"] = app_id;
+        hdrs["x-bbl-device-security-sign"] = app_sign;
+        OBN_DEBUG("cloud_print: create_task signed with application key (cert_id %s)",
+                  app_id.empty() ? "unset" : "set");
+    } else {
+        const bool pop = obn::signing::add_pop_headers(hdrs);
+        OBN_DEBUG("cloud_print: create_task PoP hdrs %s", pop ? "attached" : "unavailable");
+    }
     req.headers   = std::move(hdrs);
     req.body      = body;
     req.timeout_s = 60;
