@@ -2252,27 +2252,11 @@ std::string Agent::remote_camera_url(const std::string& dev_id)
 
     if (tt_resp.region.empty()) tt_resp.region = "us";
 
-    // Proactively send signed and encrypted prepare command so printer starts tutk_server
-    {
-        obn::json::Object lv_obj;
-        lv_obj["command"]     = obn::json::Value(std::string("prepare"));
-        lv_obj["sequence_id"] = obn::json::Value(obn::next_mqtt_seq_id());
-        lv_obj["ttcode"]      = obn::json::Value(tt_resp.uid);
-        lv_obj["authkey"]     = obn::json::Value(tt_resp.authkey);
-        lv_obj["passwd"]      = obn::json::Value(tt_resp.passwd);
-        lv_obj["region"]      = obn::json::Value(tt_resp.region);
-
-        obn::json::Object new_root;
-        new_root["liveview"] = obn::json::Value(std::move(lv_obj));
-        const std::string req_json = obn::json::Value(std::move(new_root)).dump();
-
-        OBN_INFO("camera_url(remote): dispatching liveview prepare for dev=%s uid=%s",
-                 serial.c_str(), tt_resp.uid.c_str());
-        int rc = send_message(serial, req_json, /*qos=*/0);
-        OBN_INFO("camera_url(remote): liveview prepare dev=%s rc=%d",
-                 serial.c_str(), rc);
-    }
-
+    // The cloud pushes liveview.prepare to the printer in response to the
+    // ttcode POST; stock never publishes prepare itself (research/10.03).
+    // Publishing a second prepare here restarts tutk_server and shows up as an
+    // extra command/reply on the printer, so leave it to the cloud and only
+    // wait for its reply / tutk_server enable.
     std::string turl = obn::camera::build_tutk_url(
         tt_resp.uid, tt_resp.authkey, tt_resp.passwd, tt_resp.region);
     OBN_INFO("camera_url(remote): built tutk url for dev=%s uid=%.20s region=%s",
