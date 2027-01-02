@@ -3,11 +3,17 @@
 // report subscriptions and delivery, publish success/failure, unsubscribe, and
 // disconnected-publish handling without contacting a real cloud broker.
 
+#include "obn/agent.hpp"
+#include "obn/auth.hpp"
 #include "obn/bambu_networking.hpp"
 #include "obn/cloud_session.hpp"
 #include "obn/config.hpp"
+#include "obn/json_lite.hpp"
 #include "obn/log.hpp"
+#include "obn/signing.hpp"
 #include "lan_mocks.hpp"
+
+#include <openssl/ssl.h>
 
 #include <atomic>
 #include <csignal>
@@ -15,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -74,7 +81,8 @@ struct TestDir {
         std::ofstream(key_path) << key_pem;
     }
 
-    void load_config(int port, bool skip_verify)
+    void load_config(int port, bool skip_verify, bool stock_parity = false,
+                     bool cloud_pushall_on_connect = true)
     {
         std::ofstream out(dir / obn::config::kConfigFileName);
         out << "log_level = error\n"
@@ -82,10 +90,68 @@ struct TestDir {
             << "cloud_global_mqtt_host = 127.0.0.1\n"
             << "cloud_mqtt_port = " << port << "\n"
             << "lan_tls_skip_verify = " << (skip_verify ? 1 : 0) << "\n"
+            << "stock_parity = " << (stock_parity ? 1 : 0) << "\n"
+            << "cloud_pushall_on_connect = " << (cloud_pushall_on_connect ? 1 : 0) << "\n"
             << "block_cloud = 0\n";
         out.close();
         const auto cfg = obn::config::load_or_create(dir.string());
         obn::log::apply_config(cfg);
+    }
+
+    // Seed a synthetic logged-in session so Agent::connect_cloud can start
+    // without touching a real account.
+    void seed_auth(const std::string& user_id, const std::string& token)
+    {
+        obn::auth::Store store((dir / "obn.auth.json").string());
+        obn::auth::Session s;
+        s.region       = "GLOBAL";
+        s.access_token = token;
+        s.user_id      = user_id;
+        s.expires_at   = std::chrono::system_clock::now() +
+                         std::chrono::hours(24 * 365 * 10);
+        store.set(s);
+    }
+
+    // Write a valid synthetic slicer app certificate + CRL so stock_parity
+    // app-cert provisioning can run without real credentials.
+    void write_slicer_cert_crl()
+    {
+        std::string cert_pem, key_pem;
+        if (!lanmock::make_self_signed(cert_pem, key_pem)) return;
+        std::ofstream(dir / "slicer_cert.pem") << cert_pem;
+        BIO* kb = BIO_new_mem_buf(key_pem.data(), -1);
+        EVP_PKEY* pkey = kb ? PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr) : nullptr;
+        if (kb) BIO_free(kb);
+        BIO* cb = BIO_new_mem_buf(cert_pem.data(), -1);
+        X509* cert = cb ? PEM_read_bio_X509(cb, nullptr, nullptr, nullptr) : nullptr;
+        if (cb) BIO_free(cb);
+        if (!pkey || !cert) {
+            if (pkey) EVP_PKEY_free(pkey);
+            if (cert) X509_free(cert);
+            return;
+        }
+        X509_CRL* crl = X509_CRL_new();
+        if (crl) {
+            const auto now = std::time(nullptr);
+            X509_CRL_set_version(crl, 2);
+            X509_CRL_set_issuer_name(crl, X509_get_subject_name(cert));
+            ASN1_TIME* last = ASN1_TIME_set(nullptr, now - 3600);
+            ASN1_TIME* next = ASN1_TIME_set(nullptr, now + 31536000);
+            X509_CRL_set1_lastUpdate(crl, last);
+            X509_CRL_set1_nextUpdate(crl, next);
+            ASN1_TIME_free(last);
+            ASN1_TIME_free(next);
+            if (X509_CRL_sign(crl, pkey, EVP_sha256()) > 0) {
+                BIO* out = BIO_new_file((dir / "slicer_crl.pem").string().c_str(), "w");
+                if (out) {
+                    PEM_write_bio_X509_CRL(out, crl);
+                    BIO_free(out);
+                }
+            }
+            X509_CRL_free(crl);
+        }
+        X509_free(cert);
+        EVP_PKEY_free(pkey);
     }
 
 };
@@ -325,6 +391,116 @@ static int test_connected_subscriptions_and_publish()
     return 0;
 }
 
+template <typename Broker>
+static std::vector<typename Broker::Pub> pubs_with_command(
+    const Broker& broker, const std::string& topic,
+    const std::string& command)
+{
+    std::vector<typename Broker::Pub> out;
+    const std::string needle = "\"command\":\"" + command + "\"";
+    for (const auto& p : broker.pubs()) {
+        if (p.topic == topic && p.payload.find(needle) != std::string::npos)
+            out.push_back(p);
+    }
+    return out;
+}
+
+template <typename Broker>
+static bool has_subscription(const Broker& broker, const std::string& topic)
+{
+    for (const auto& t : broker.subscriptions())
+        if (t == topic) return true;
+    return false;
+}
+
+static int test_agent_stock_parity_cert_provision_trigger()
+{
+    TestDir td;
+    TlsBrokerMock broker(td.cert_path, td.key_path, 0);
+    CHECK(broker.port() > 0);
+    td.load_config(broker.port(), true, /*stock_parity=*/true,
+                   /*cloud_pushall_on_connect=*/true);
+    td.seed_auth("1234567890", "synthetic-token");
+    td.write_slicer_cert_crl();
+
+    obn::Agent a(td.dir.string());
+    a.set_config_dir(td.dir.string());
+    std::mutex cb_mu;
+    int reports = 0;
+    a.set_on_message_fn([&](std::string, std::string) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        ++reports;
+    });
+    CHECK(a.connect_cloud() == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] { return broker.got_connect() && broker.got_connack(); }, 5000));
+    CHECK(a.cloud_add_subscribe({"DEV1"}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(wait_until([&] {
+        return has_subscription(broker, "device/DEV1/report");
+    }, 5000));
+
+    // Studio calls install_device_cert immediately after add_subscribe and
+    // ~1 Hz on its refresh timer. Before any report it must not provision.
+    a.install_device_cert("DEV1", /*lan_only=*/false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "app_cert_list").empty());
+
+    // Differential status (msg 1) and an empty report must not trigger the
+    // stock app-cert provisioning sequence, including via install_device_cert.
+    broker.queue_publish("device/DEV1/report",
+                         R"({"print":{"command":"push_status","msg":1,"sequence_id":"1","bed_temper":30}})");
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        return reports >= 1;
+    }, 5000));
+    a.install_device_cert("DEV1", /*lan_only=*/false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "app_cert_list").empty());
+
+    broker.queue_publish("device/DEV1/report", "{}");
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        return reports >= 2;
+    }, 5000));
+    a.install_device_cert("DEV1", /*lan_only=*/false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "app_cert_list").empty());
+
+    // A full snapshot (msg 0) starts app_cert_list at QoS 1.
+    broker.queue_publish("device/DEV1/report",
+                         R"({"print":{"command":"push_status","msg":0,"sequence_id":"2"}})");
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "app_cert_list").size() == 1;
+    }, 5000));
+    const auto list_pubs = pubs_with_command(broker, "device/DEV1/request", "app_cert_list");
+    CHECK(list_pubs.size() == 1);
+    CHECK(list_pubs[0].qos == 1);
+    // A refresh-tick install_device_cert while the list is in flight must not
+    // launch a second provisioning sequence.
+    a.install_device_cert("DEV1", /*lan_only=*/false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(pubs_with_command(broker, "device/DEV1/request", "app_cert_list").size() == 1);
+
+    std::string seq;
+    if (auto j = obn::json::parse(list_pubs[0].payload)) {
+        seq = j->find("security.sequence_id").as_string();
+    }
+    CHECK(!seq.empty());
+
+    // The app_cert_list reply drives app_cert_install at QoS 1.
+    broker.queue_publish("device/DEV1/report",
+        std::string(R"({"security":{"command":"app_cert_list","cert_ids":[],"result":"SUCCESS","sequence_id":")") +
+        seq + R"(","type":"app"}})");
+    CHECK(wait_until([&] {
+        return pubs_with_command(broker, "device/DEV1/request", "app_cert_install").size() == 1;
+    }, 5000));
+    const auto install_pubs = pubs_with_command(broker, "device/DEV1/request", "app_cert_install");
+    CHECK(install_pubs.size() == 1);
+    CHECK(install_pubs[0].qos == 1);
+
+    a.disconnect_cloud();
+    return 0;
+}
+
 int main()
 {
     std::signal(SIGPIPE, SIG_IGN);
@@ -338,6 +514,8 @@ int main()
         {"connack_other_failure", [] { return test_connack_failure_mapping(1, -1); }},
         {"disconnect_callback", test_disconnect_callback},
         {"subscriptions_and_publish", test_connected_subscriptions_and_publish},
+        {"agent_stock_parity_cert_provision_trigger",
+         test_agent_stock_parity_cert_provision_trigger},
     };
     for (const auto& c : cases) {
         const int rc = c.fn();

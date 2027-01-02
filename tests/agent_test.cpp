@@ -1018,6 +1018,19 @@ static void test_disconnect_latches_pending_autostart()
 }
 #endif
 
+static void test_full_push_status_report_predicate()
+{
+    CHECK(!obn::Agent::test_is_full_push_status_report("{}"));
+    CHECK(!obn::Agent::test_is_full_push_status_report(
+        R"({"print":{"command":"push_status","msg":1,"sequence_id":"1"}})"));
+    CHECK(!obn::Agent::test_is_full_push_status_report(
+        R"({"print":{"command":"push_status","sequence_id":"2"}})"));
+    CHECK(!obn::Agent::test_is_full_push_status_report(
+        R"({"security":{"command":"app_cert_list","type":"app","sequence_id":"3"}})"));
+    CHECK(obn::Agent::test_is_full_push_status_report(
+        R"({"print":{"command":"push_status","msg":0,"sequence_id":"4"}})"));
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -1066,6 +1079,7 @@ int main()
     test_cloud_message_callback_registered_after_connect();
     test_cloud_message_callback_replaced_and_cleared();
     test_cloud_subscribe_failure_callback_follows_registration();
+    test_full_push_status_report_predicate();
 
 #if !defined(_WIN32)
     test_stock_parity_verified_lan_captures_missing_pin();
