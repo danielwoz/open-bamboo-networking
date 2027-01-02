@@ -87,9 +87,17 @@ std::string CloudSession::request_topic_(const std::string& dev_id) const
     return "device/" + dev_id + "/request";
 }
 
+std::string CloudSession::user_request_topic_() const
+{
+    // Stock subscribes user/<username>/request, where the username is the
+    // MQTT account username u_<user_id>.
+    return "user/u_" + user_id_ + "/request";
+}
+
 int CloudSession::start(ConnectedCb on_connected,
                         MessageCb   on_message,
                         SubscribeFailedCb on_subscribe_failed,
+                        UserMessageCb on_user_message,
                         SubscribeAckCb on_subscribe_ack)
 {
     if (started_.exchange(true, std::memory_order_acq_rel)) {
@@ -107,6 +115,7 @@ int CloudSession::start(ConnectedCb on_connected,
         on_connected_       = std::move(on_connected);
         on_message_         = std::move(on_message);
         on_subscribe_failed_= std::move(on_subscribe_failed);
+        on_user_message_    = std::move(on_user_message);
         on_subscribe_ack_   = std::move(on_subscribe_ack);
         user_id             = user_id_;
         token               = access_token_;
@@ -139,6 +148,7 @@ int CloudSession::start(ConnectedCb on_connected,
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 active_.clear();
+                user_subscribed_ = false;
                 apply_subscriptions_locked_();
             }
         } else {
@@ -165,6 +175,7 @@ int CloudSession::start(ConnectedCb on_connected,
             std::lock_guard<std::mutex> lk(mu_);
             cb = on_connected_;
             active_.clear();
+            user_subscribed_ = false;
         }
         if (cb) {
             // status=-1 so Studio treats it as a transport failure and
@@ -177,7 +188,7 @@ int CloudSession::start(ConnectedCb on_connected,
 
     client->set_on_subscribe([this](const std::string& topic, int granted_qos) {
         // Only device report subscriptions drive the cloud printer-online
-        // notification. Ignore unrelated topics.
+        // notification. Ignore the user-channel SUBACK and unrelated topics.
         const std::string kPrefix = "device/";
         const std::string kSuffix = "/report";
         if (topic.size() <= kPrefix.size() + kSuffix.size() ||
@@ -207,27 +218,43 @@ int CloudSession::start(ConnectedCb on_connected,
     });
 
     client->set_on_message([this](const mqtt::Message& msg) {
-        // Topic is device/<dev_id>/report. Pull the dev_id out; any
-        // other topic shape we ignore (shouldn't happen - we only ever
-        // subscribe to report topics).
-        const std::string kPrefix = "device/";
-        const std::string kSuffix = "/report";
-        std::string dev_id;
-        if (msg.topic.size() > kPrefix.size() + kSuffix.size()
-            && msg.topic.compare(0, kPrefix.size(), kPrefix) == 0
-            && msg.topic.compare(msg.topic.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
-            dev_id = msg.topic.substr(kPrefix.size(),
-                                      msg.topic.size() - kPrefix.size() - kSuffix.size());
-        } else {
-            OBN_DEBUG("cloud mqtt: ignoring topic %s", msg.topic.c_str());
+        // Device topics carry report frames; stock-parity user sessions also
+        // subscribe user/<username>/request for user-channel frames. Any
+        // other topic shape is ignored.
+        const std::string kDevicePrefix = "device/";
+        const std::string kReportSuffix = "/report";
+        const std::string kUserPrefix   = "user/";
+        const std::string kRequestSuffix= "/request";
+        if (msg.topic.size() > kDevicePrefix.size() + kReportSuffix.size()
+            && msg.topic.compare(0, kDevicePrefix.size(), kDevicePrefix) == 0
+            && msg.topic.compare(msg.topic.size() - kReportSuffix.size(),
+                                 kReportSuffix.size(), kReportSuffix) == 0) {
+            const std::string dev_id = msg.topic.substr(
+                kDevicePrefix.size(),
+                msg.topic.size() - kDevicePrefix.size() - kReportSuffix.size());
+            MessageCb cb;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cb = on_message_;
+            }
+            if (cb) cb(dev_id, msg.payload);
             return;
         }
-        MessageCb cb;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cb = on_message_;
+        if (msg.topic.size() > kUserPrefix.size() + kRequestSuffix.size()
+            && msg.topic.compare(0, kUserPrefix.size(), kUserPrefix) == 0
+            && msg.topic.compare(msg.topic.size() - kRequestSuffix.size(),
+                                 kRequestSuffix.size(), kRequestSuffix) == 0) {
+            UserMessageCb cb;
+            std::string user_id;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cb = on_user_message_;
+                user_id = user_id_;
+            }
+            if (cb) cb(std::move(user_id), msg.payload);
+            return;
         }
-        if (cb) cb(std::move(dev_id), msg.payload);
+        OBN_DEBUG("cloud mqtt: ignoring topic %s", msg.topic.c_str());
     });
 
     mqtt::ConnectConfig cfg;
@@ -279,14 +306,25 @@ void CloudSession::stop()
 {
     if (!started_.exchange(false, std::memory_order_acq_rel)) return;
     std::shared_ptr<mqtt::Client> client;
+    std::string user_topic;
+    bool unsubscribe_user = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         client = std::move(client_);
+        if (user_subscribed_) {
+            user_topic = user_request_topic_();
+            unsubscribe_user = true;
+        }
+        user_subscribed_ = false;
     }
     // Joins the loop thread, so mu_ must not be held: its callbacks take it.
     // A publisher still holding a snapshot keeps the object alive; its final
     // release is then a plain mosquitto_destroy.
-    if (client) client->disconnect();
+    if (client) {
+        // Stock unsubscribes the user channel before DISCONNECT on teardown.
+        if (unsubscribe_user) client->unsubscribe(user_topic);
+        client->disconnect();
+    }
     connected_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lk(mu_);
     active_.clear();
@@ -320,6 +358,20 @@ int CloudSession::del_subscribe(const std::vector<std::string>& dev_ids)
 void CloudSession::apply_subscriptions_locked_()
 {
     if (!client_) return;
+    // Stock parity subscribes the account user channel once on CONNACK before
+    // any device report topic. The default mode keeps device-only topics.
+    if (obn::config::current().stock_parity && !user_id_.empty() &&
+        !user_subscribed_) {
+        const std::string topic = user_request_topic_();
+        int rc = client_->subscribe(topic, /*qos=*/0);
+        if (rc == MOSQ_ERR_SUCCESS) {
+            user_subscribed_ = true;
+            OBN_INFO("cloud mqtt: subscribed to user channel");
+        } else {
+            OBN_WARN("cloud mqtt: subscribe user channel failed rc=%d (%s)",
+                     rc, mqtt::Client::err_str(rc));
+        }
+    }
     // Collect everything we need to act on into local vectors so we
     // can release the lock before calling user callbacks.
     std::vector<std::string> to_sub;

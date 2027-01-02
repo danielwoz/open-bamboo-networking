@@ -3700,6 +3700,20 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
     };
 }
 
+BBL::OnMessageFn Agent::make_cloud_user_message_callback()
+{
+    return [this](std::string user_id, std::string json) {
+        // Stock cloud sessions also subscribe the account user channel; read
+        // Studio's handler fresh for each frame and dispatch outside mu_.
+        BBL::OnMessageFn on_user;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            on_user = on_user_message_;
+        }
+        if (on_user) on_user(std::move(user_id), std::move(json));
+    };
+}
+
 std::function<void(std::string)> Agent::make_cloud_subscribe_ack_callback()
 {
     return [this](std::string dev_id) {
@@ -3850,10 +3864,12 @@ int Agent::connect_cloud()
 
     auto on_sub_fail_cb = make_cloud_subscribe_failure_callback();
 
+    auto on_user_msg_cb = make_cloud_user_message_callback();
+
     auto on_sub_ack_cb = make_cloud_subscribe_ack_callback();
 
     return session->start(on_connected_cb, on_msg_cb, on_sub_fail_cb,
-                          on_sub_ack_cb);
+                          on_user_msg_cb, on_sub_ack_cb);
 }
 
 int Agent::disconnect_cloud()

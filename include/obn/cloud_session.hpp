@@ -39,6 +39,9 @@ public:
     using ConnectedCb = std::function<void(int status, int reason_code,
                                            std::string msg)>;
     using MessageCb   = std::function<void(std::string dev_id, std::string json)>;
+    // Cloud user-channel frames (user/<username>/request) are delivered with
+    // the authenticated numeric user_id, matching Studio's on_user_message ABI.
+    using UserMessageCb = std::function<void(std::string user_id, std::string json)>;
     using SubscribeFailedCb = std::function<void(std::string dev_id)>;
     // Called after the broker's SUBACK accepts a device/<id>/report subscribe.
     // Stock 02.09.02.50 fires on_printer_connected at this point, before any
@@ -67,6 +70,7 @@ public:
     int start(ConnectedCb on_connected,
               MessageCb   on_message,
               SubscribeFailedCb on_subscribe_failed = {},
+              UserMessageCb on_user_message = {},
               SubscribeAckCb on_subscribe_ack = {});
 
     // Tear the session down. Blocks until the network thread has
@@ -99,11 +103,14 @@ public:
 private:
     std::string report_topic_(const std::string& dev_id) const;
     std::string request_topic_(const std::string& dev_id) const;
+    // Stock-parity user channel topic: user/u_<user_id>/request.
+    std::string user_request_topic_() const;
 
     std::string mqtt_host_() const;
-    // Called under mu_ after every successful CONNACK: iterates subscribed_,
-    // issues SUBSCRIBE for each dev_id that is not yet in active_, and
-    // populates active_ on success.
+    // Called under mu_ after every successful CONNACK: issues the stock user
+    // channel SUBSCRIBE once per connection when stock_parity is on, then
+    // iterates subscribed_, issues SUBSCRIBE for each dev_id that is not yet
+    // in active_, and populates active_ on success.
     void apply_subscriptions_locked_();
 
     mutable std::mutex mu_;
@@ -119,8 +126,12 @@ private:
     std::shared_ptr<mqtt::Client> client_;
     ConnectedCb                   on_connected_;
     MessageCb                     on_message_;
+    UserMessageCb                 on_user_message_;
     SubscribeAckCb                on_subscribe_ack_;
     SubscribeFailedCb             on_subscribe_failed_;
+    // Whether the stock user-channel topic was subscribed on the current
+    // broker connection. Guarded by mu_.
+    bool                          user_subscribed_ = false;
 
     std::atomic<bool> connected_{false};
     std::atomic<bool> started_{false};
