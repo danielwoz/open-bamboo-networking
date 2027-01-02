@@ -224,6 +224,8 @@ cmake --install build --config Release
 
 `cmake --install` runs the automated install. For the manual steps (copy paths, conf keys), see [Manual installation](#manual-installation) below.
 
+With `OBN_DEFAULT_STOCK_PARITY=ON` (or `stock_parity = 1` in `obn.conf`), a Windows build presents the stock Windows application certificate id on the app-cert status request. That id is not in the source: pass it with `-DOBN_WINDOWS_APP_CERT_ID=<id>` (letters, digits and `-`). Without it, and without a slicer certificate whose leaf names the id, a Windows stock-parity build skips that request instead of sending the Linux id.
+
 ## Manual installation
 
 First, copy the plugin binaries themselves: `*.so` on Linux and `*.dll` on Windows.
