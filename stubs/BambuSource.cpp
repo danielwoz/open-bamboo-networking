@@ -2315,8 +2315,10 @@ static int bambu_get_stream_info_impl(Bambu_Tunnel tunnel, int index,
         info->format_type             = (t->sub_type == MJPG)
                                             ? video_jpeg
                                             : video_avc_byte_stream;
-        info->format_size             = 0;
-        info->max_frame_size          = static_cast<int>(kMaxFrameSize);
+        // Stock reports format_size 40 for the AVC byte-stream and 0 for
+        // MJPEG, and max_frame_size 0 for both.
+        info->format_size             = (t->sub_type == MJPG) ? 0 : 40;
+        info->max_frame_size          = 0;
         info->format_buffer           = nullptr;
         return Bambu_success;
     }
@@ -2332,8 +2334,8 @@ static int bambu_get_stream_info_impl(Bambu_Tunnel tunnel, int index,
     info->format_type             = (t->sub_type == MJPG)
                                         ? video_jpeg
                                         : video_avc_byte_stream;
-    info->format_size             = 0;
-    info->max_frame_size          = static_cast<int>(kMaxFrameSize);
+    info->format_size             = (t->sub_type == MJPG) ? 0 : 40;
+    info->max_frame_size          = 0;
     info->format_buffer           = nullptr;
     return Bambu_success;
 }
