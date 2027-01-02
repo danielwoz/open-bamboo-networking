@@ -279,6 +279,36 @@ void test_update_tokens_and_profile(Result& r)
     fs::remove(path);
 }
 
+#if !defined(_WIN32)
+// A rename that fails (target path is a directory) cleans up the temp file.
+void test_persist_rename_failure(Result& r)
+{
+    const fs::path dir = fs::temp_directory_path() / "obn_auth_test_rename_fail";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    const fs::path target = dir / "target";
+    fs::create_directories(target);
+
+    obn::auth::Store store(target.string());
+    obn::auth::Session s;
+    s.access_token = "tok";
+    store.set(s);
+    EXPECT(r, !fs::exists(target.string() + ".tmp"));
+    fs::remove_all(dir, ec);
+}
+
+// An unopenable temp path (parent is a regular file) fails without throwing.
+void test_persist_precreate_failure(Result& r)
+{
+    obn::auth::Store store("/dev/null/obn_auth_test.json");
+    obn::auth::Session s;
+    s.access_token = "tok";
+    store.set(s);
+    EXPECT(r, store.snapshot().access_token == "tok");
+}
+#endif
+
 int main()
 {
     Result r;
@@ -293,6 +323,10 @@ int main()
     test_clear_resets_beta(r);
     test_load_malformed_and_identifier(r);
     test_update_tokens_and_profile(r);
+#if !defined(_WIN32)
+    test_persist_rename_failure(r);
+    test_persist_precreate_failure(r);
+#endif
     std::printf("auth_persist_test: %d passed, %d failed\n", r.passed, r.failed);
     return r.failed == 0 ? 0 : 1;
 }
