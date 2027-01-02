@@ -58,7 +58,10 @@ void global_init();
 
 // The header lines perform() sends for `req`, in wire order: the request's
 // own headers plus the defaults (User-Agent, accept, Content-Type for bodies).
-std::vector<std::pair<std::string, std::string>> build_headers(const Request& req);
+// `windows_parity` puts the headers of Bambu hosts in the stock Windows
+// order; perform() passes stock_identity::windows_parity().
+std::vector<std::pair<std::string, std::string>>
+build_headers(const Request& req, bool windows_parity);
 
 // Execute the request and return the response. Never throws.
 Response perform(const Request& req);

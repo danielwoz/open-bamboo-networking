@@ -1,6 +1,7 @@
 #include "obn/http_client.hpp"
 
 #include "obn/log.hpp"
+#include "obn/stock_identity.hpp"
 
 #include <curl/curl.h>
 
@@ -26,6 +27,24 @@ std::string default_user_agent()
 #    error "OBN_VERSION_STRING is not defined; build through the top-level ./configure or pass -DOBN_VERSION=... to cmake"
 #endif
     return std::string("OBN/") + OBN_VERSION_STRING;
+}
+
+bool is_bambu_host(const std::string& url)
+{
+    std::size_t b = url.find("://");
+    b = b == std::string::npos ? 0 : b + 3;
+    std::size_t e = url.find_first_of(":/?#", b);
+    std::string host = url.substr(b, e == std::string::npos ? std::string::npos : e - b);
+    for (auto& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const char* domain : {"bambulab.com", "bambulab.cn"}) {
+        const std::string d(domain);
+        if (host == d) return true;
+        if (host.size() > d.size() &&
+            host.compare(host.size() - d.size(), d.size(), d) == 0 &&
+            host[host.size() - d.size() - 1] == '.')
+            return true;
+    }
+    return false;
 }
 
 size_t on_body(void* ptr, size_t size, size_t nmemb, void* userdata)
@@ -111,7 +130,8 @@ void global_init()
     g_inited.store(true, std::memory_order_release);
 }
 
-std::vector<std::pair<std::string, std::string>> build_headers(const Request& req)
+std::vector<std::pair<std::string, std::string>>
+build_headers(const Request& req, bool windows_parity)
 {
     std::vector<std::pair<std::string, std::string>> hvec;
     bool        have_ua = false;
@@ -134,6 +154,9 @@ std::vector<std::pair<std::string, std::string>> build_headers(const Request& re
         (req.method == Method::DEL && !req.body.empty());
     if (method_has_body && !have_ct && !req.no_default_content_type)
         hvec.emplace_back("Content-Type", "application/json");
+    // Match the stock Windows plugin's on-wire header order on Bambu hosts.
+    if (windows_parity && is_bambu_host(req.url))
+        obn::stock_identity::sort_headers(hvec);
     return hvec;
 }
 
@@ -153,7 +176,7 @@ Response perform(const Request& req)
         req.method == Method::PATCH ||
         (req.method == Method::DEL && !req.body.empty());
     curl_slist* hdrs = nullptr;
-    for (const auto& [k, v] : build_headers(req)) {
+    for (const auto& [k, v] : build_headers(req, obn::stock_identity::windows_parity())) {
         // libcurl idiom: "Header:" (no value, no space) removes an
         // internally-added header such as Content-Type or Expect.
         // "Header: value" sends the header normally.
